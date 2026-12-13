@@ -16,6 +16,7 @@ package gocompress
 
 import (
 	"io"
+	"sync"
 
 	"github.com/klauspost/compress/flate"
 )
@@ -26,13 +27,25 @@ const (
 )
 
 // DeflateCompressor implements the compression handler for deflate encoding.
+// Encoders and decoders are pooled, so close every writer and reader it returns.
 type DeflateCompressor struct{}
 
 var _ Compressor = (*DeflateCompressor)(nil)
 
+//nolint:gochecknoglobals // Encoders and decoders are shared across calls.
+var (
+	deflateWriterPool = newWriterPool(
+		func(w io.Writer) (*flate.Writer, error) {
+			return flate.NewWriter(w, flate.DefaultCompression)
+		},
+	)
+	deflateReaderPool sync.Pool
+)
+
 // NewWriter will create a new compression encoder.
+// Closing it returns the encoder to a pool, so it must not be used afterwards.
 func (dc DeflateCompressor) NewWriter(w io.Writer) (io.WriteCloser, error) {
-	return flate.NewWriter(w, flate.DefaultCompression)
+	return deflateWriterPool.Get(w)
 }
 
 // Compress the reader content with deflate encoding.
@@ -47,10 +60,18 @@ func (dc DeflateCompressor) Compress(w io.Writer, src io.Reader) (int64, error) 
 
 // Decompress the reader content with deflate encoding.
 func (dc DeflateCompressor) Decompress(reader io.ReadCloser) (io.ReadCloser, error) {
-	compressionReader := flate.NewReader(reader)
+	fr, ok := deflateReaderPool.Get().(io.ReadCloser)
+	if ok {
+		// Readers from flate.NewReader always implement flate.Resetter.
+		err := fr.(flate.Resetter).Reset(reader, nil) //nolint:forcetypeassert
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		fr = flate.NewReader(reader)
+	}
 
-	return readCloserWrapper{
-		CompressionReader: compressionReader,
-		OriginalReader:    reader,
-	}, nil
+	return newPooledReader(fr, reader, func() {
+		deflateReaderPool.Put(fr)
+	}), nil
 }

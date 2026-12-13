@@ -16,7 +16,6 @@
 package gocompress
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -105,13 +104,16 @@ func (c Compressors) CompressFormat(
 		return 0, err
 	}
 
-	// Benchmarks prove that the performance of synchronous compression is
-	// better than io.Pipe when compressing 1 or 2 formats.
-	if len(formats) <= 2 { //nolint:mnd
-		return c.compressMultipleFormatsSync(w, data, formats)
+	compressors, err := c.lookupCompressors(formats)
+	if err != nil {
+		return 0, err
 	}
 
-	return c.compressMultipleFormats(w, data, formats)
+	if len(compressors) == 1 {
+		return compressors[0].Compress(w, data)
+	}
+
+	return compressChain(w, data, compressors)
 }
 
 // Decompress reads and decompresses the reader with an equivalent content encoding.
@@ -189,109 +191,49 @@ func (c Compressors) parseContentEncoding(encoding string) ([]CompressionFormat,
 	return c.ParseSupportedEncoding(encoding)
 }
 
-func (c Compressors) compressMultipleFormats(
-	w io.Writer,
-	data io.Reader,
-	formats []CompressionFormat,
-) (int64, error) {
-	compressors, err := c.lookupCompressors(formats)
-	if err != nil {
-		return 0, err
-	}
+// compressChain streams data through every encoder in one pass, without buffering
+// intermediate results or starting goroutines. The first format is applied first,
+// so it is the innermost writer and the last format writes to w.
+func compressChain(w io.Writer, data io.Reader, compressors []Compressor) (int64, error) {
+	writers := make([]io.WriteCloser, 0, len(compressors))
 
-	pr, pw := io.Pipe()
-
-	var writer io.Writer = pw
-
-	closers := make([]io.Closer, 0, len(compressors))
-
-	// Close from the top-level writer down, so each layer flushes into the next one.
+	// Close from the first format outwards, so each layer flushes into the next one.
 	closeAll := func() error {
 		var errs []error
 
-		for _, v := range slices.Backward(closers) {
-			errs = append(errs, v.Close())
+		for _, writer := range slices.Backward(writers) {
+			errs = append(errs, writer.Close())
 		}
 
 		return errors.Join(errs...)
 	}
 
+	dst := w
+
 	for _, compressor := range slices.Backward(compressors) {
-		cw, err := compressor.NewWriter(writer)
+		writer, err := compressor.NewWriter(dst)
 		if err != nil {
 			_ = closeAll()
-			_ = pr.Close()
-			_ = pw.Close()
 
 			return 0, err
 		}
 
-		closers = append(closers, cw)
-		writer = cw
+		writers = append(writers, writer)
+		dst = writer
 	}
 
-	readCount := make(chan int64, 1)
+	n, err := copyBuffer(dst, data)
+	closeErr := closeAll()
 
-	go func() {
-		n, err := io.Copy(writer, data)
-
-		_ = pw.CloseWithError(errors.Join(err, closeAll()))
-
-		readCount <- n
-	}()
-
-	_, err = io.Copy(w, pr)
-
-	// Unblock the goroutine if the copy to w stopped early, then wait for it to exit.
-	_ = pr.CloseWithError(err)
-
-	return <-readCount, err
-}
-
-func (c Compressors) compressMultipleFormatsSync(
-	w io.Writer,
-	data io.Reader,
-	formats []CompressionFormat,
-) (int64, error) {
-	compressors, err := c.lookupCompressors(formats)
 	if err != nil {
-		return 0, err
+		return n, err
 	}
 
-	var (
-		readCount int64
-		src       = data
-	)
-
-	for i, compressor := range compressors {
-		dst := w
-
-		var buf *bytes.Buffer
-
-		if i < len(compressors)-1 {
-			buf = new(bytes.Buffer)
-			dst = buf
-		}
-
-		n, err := compressor.Compress(dst, src)
-		if i == 0 {
-			readCount = n
-		}
-
-		if err != nil {
-			return readCount, err
-		}
-
-		if buf != nil {
-			src = buf
-		}
-	}
-
-	return readCount, nil
+	return n, closeErr
 }
 
-// lookupCompressors resolves every format before any work starts, so an
-// unsupported format fails without leaving encoders open.
+// lookupCompressors resolves every format before any encoder is created, so an
+// unsupported format fails without allocating anything.
 func (c Compressors) lookupCompressors(formats []CompressionFormat) ([]Compressor, error) {
 	compressors := make([]Compressor, len(formats))
 
@@ -310,7 +252,7 @@ func (c Compressors) lookupCompressors(formats []CompressionFormat) ([]Compresso
 // copyAndClose copies src into wc, then closes wc to flush the final block.
 // It returns the number of bytes read from src and the first error.
 func copyAndClose(wc io.WriteCloser, src io.Reader) (int64, error) {
-	n, err := io.Copy(wc, src)
+	n, err := copyBuffer(wc, src)
 	closeErr := wc.Close()
 
 	if err != nil {
@@ -318,20 +260,4 @@ func copyAndClose(wc io.WriteCloser, src io.Reader) (int64, error) {
 	}
 
 	return n, closeErr
-}
-
-type readCloserWrapper struct {
-	CompressionReader io.ReadCloser
-	OriginalReader    io.ReadCloser
-}
-
-// Close releases the decoder first, then the reader it was decoding from.
-func (rcw readCloserWrapper) Close() error {
-	decoderErr := rcw.CompressionReader.Close()
-
-	return errors.Join(decoderErr, rcw.OriginalReader.Close())
-}
-
-func (rcw readCloserWrapper) Read(p []byte) (int, error) {
-	return rcw.CompressionReader.Read(p)
 }

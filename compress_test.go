@@ -492,10 +492,7 @@ func TestMultiEncodingRoundtrip(t *testing.T) {
 	c := NewCompressors()
 	testData := "Hello, multi-encoding world! " + strings.Repeat("compress me", 100)
 
-	// compressMultipleFormats applies formats[0..len-2] via NewWriter and the
-	// final format via the last compressor.Compress call in CompressFormat.
-	// Decompress reverses the order. Only pairs where both sides are handled
-	// correctly produce valid roundtrips.
+	// Compress applies the formats left to right; Decompress reverses the order.
 	tests := []struct {
 		name     string
 		encoding string
@@ -625,67 +622,4 @@ func TestIsEncodingSupportedPartialMatch(t *testing.T) {
 	if c.IsEncodingSupported("brotli, lzma") {
 		t.Error("IsEncodingSupported(\"brotli, lzma\") = true, want false")
 	}
-}
-
-func BenchmarkCompressionPipelines(b *testing.B) {
-	c := NewCompressors()
-	testData := "Hello, multi-encoding world! " + strings.Repeat("compress me", 100)
-
-	b.Run("pipe2", func(b *testing.B) {
-		for b.Loop() {
-			// Compress
-			var compressed bytes.Buffer
-			_, err := c.compressMultipleFormats(&compressed, strings.NewReader(testData), []CompressionFormat{
-				EncodingDeflate,
-				EncodingGzip,
-			})
-			if err != nil {
-				panic(err)
-			}
-		}
-	})
-
-	b.Run("sync2", func(b *testing.B) {
-		for b.Loop() {
-			// Compress
-			var compressed bytes.Buffer
-			_, err := c.compressMultipleFormatsSync(&compressed, strings.NewReader(testData), []CompressionFormat{
-				EncodingDeflate,
-				EncodingGzip,
-			})
-			if err != nil {
-				panic(err)
-			}
-		}
-	})
-
-	b.Run("pipe3", func(b *testing.B) {
-		for b.Loop() {
-			// Compress
-			var compressed bytes.Buffer
-			_, err := c.compressMultipleFormats(&compressed, strings.NewReader(testData), []CompressionFormat{
-				EncodingDeflate,
-				EncodingGzip,
-				EncodingZstd,
-			})
-			if err != nil {
-				panic(err)
-			}
-		}
-	})
-
-	b.Run("sync3", func(b *testing.B) {
-		for b.Loop() {
-			// Compress
-			var compressed bytes.Buffer
-			_, err := c.compressMultipleFormatsSync(&compressed, strings.NewReader(testData), []CompressionFormat{
-				EncodingDeflate,
-				EncodingGzip,
-				EncodingZstd,
-			})
-			if err != nil {
-				panic(err)
-			}
-		}
-	})
 }

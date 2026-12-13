@@ -17,6 +17,7 @@ package gocompress
 import (
 	"fmt"
 	"io"
+	"sync"
 
 	"github.com/klauspost/compress/zstd"
 )
@@ -32,20 +33,43 @@ const (
 )
 
 // ZstdCompressor implements the compression handler for zstandard encoding.
+// Encoders and decoders are pooled, so close every writer and reader it returns.
 type ZstdCompressor struct{}
 
 var _ Compressor = (*ZstdCompressor)(nil)
 
+//nolint:gochecknoglobals // Encoders and decoders are shared across calls.
+var (
+	zstdWriterPool = newWriterPool(
+		func(w io.Writer) (*zstd.Encoder, error) {
+			encoder, err := zstd.NewWriter(
+				w,
+				zstd.WithWindowSize(zstdMaxWindowSize),
+				// Encode synchronously: each HTTP body is its own stream, and the
+				// default starts GOMAXPROCS goroutines per encoder.
+				zstd.WithEncoderConcurrency(1),
+			)
+			if err != nil {
+				return nil, fmt.Errorf("failed to create the zstd writer: %w", err)
+			}
+
+			return encoder, nil
+		},
+	)
+	zstdReaderPool sync.Pool
+)
+
 // NewWriter will create a new compression encoder.
+// Closing it returns the encoder to a pool, so it must not be used afterwards.
 func (zc ZstdCompressor) NewWriter(w io.Writer) (io.WriteCloser, error) {
-	return zstd.NewWriter(w, zstd.WithWindowSize(zstdMaxWindowSize))
+	return zstdWriterPool.Get(w)
 }
 
 // Compress the reader content with zstd encoding.
 func (zc ZstdCompressor) Compress(w io.Writer, src io.Reader) (int64, error) {
 	zw, err := zc.NewWriter(w)
 	if err != nil {
-		return 0, fmt.Errorf("failed to create the zstd writer: %w", err)
+		return 0, err
 	}
 
 	return copyAndClose(zw, src)
@@ -53,30 +77,29 @@ func (zc ZstdCompressor) Compress(w io.Writer, src io.Reader) (int64, error) {
 
 // Decompress the reader content with zstd encoding.
 func (zc ZstdCompressor) Decompress(reader io.ReadCloser) (io.ReadCloser, error) {
-	compressionReader, err := zstd.NewReader(
-		reader,
-		zstd.WithDecoderMaxWindow(zstdMaxWindowSize),
-		// Decode synchronously, so one request cannot start several decoding goroutines.
-		zstd.WithDecoderConcurrency(1),
-	)
-	if err != nil {
-		return nil, err
+	decoder, ok := zstdReaderPool.Get().(*zstd.Decoder)
+	if ok {
+		err := decoder.Reset(reader)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		var err error
+
+		decoder, err = zstd.NewReader(
+			reader,
+			zstd.WithDecoderMaxWindow(zstdMaxWindowSize),
+			// Decode synchronously, so one request cannot start several decoding goroutines.
+			zstd.WithDecoderConcurrency(1),
+		)
+		if err != nil {
+			return nil, err
+		}
 	}
 
-	return readCloserWrapper{
-		CompressionReader: &zstdReader{
-			Decoder: compressionReader,
-		},
-		OriginalReader: reader,
-	}, nil
-}
-
-type zstdReader struct {
-	*zstd.Decoder
-}
-
-func (zd *zstdReader) Close() error {
-	zd.Decoder.Close()
-
-	return nil
+	return newPooledReader(decoder, reader, func() {
+		// Reset(nil) drops the reference to the input while the decoder sits in the pool.
+		_ = decoder.Reset(nil)
+		zstdReaderPool.Put(decoder)
+	}), nil
 }

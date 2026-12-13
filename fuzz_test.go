@@ -18,12 +18,16 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"slices"
 	"strings"
 	"testing"
 )
 
-// fuzzFormats maps fuzzer bytes to formats; empty entries exercise skipping.
-var fuzzFormats = []CompressionFormat{EncodingGzip, EncodingDeflate, EncodingZstd, ""}
+// encodingFormats are the formats that change data.
+var encodingFormats = []CompressionFormat{EncodingGzip, EncodingDeflate, EncodingZstd}
+
+// fuzzFormats maps fuzzer bytes to formats; identity and empty entries exercise skipping.
+var fuzzFormats = append(slices.Clone(encodingFormats), EncodingIdentity, "")
 
 // pickFormats turns each selector byte into a format, up to the default layer limit.
 func pickFormats(selectors []byte) []CompressionFormat {
@@ -211,7 +215,7 @@ func FuzzDecompress(f *testing.F) {
 	}
 
 	f.Fuzz(func(t *testing.T, data []byte, selector byte) {
-		format := fuzzFormats[int(selector)%(len(fuzzFormats)-1)]
+		format := encodingFormats[int(selector)%len(encodingFormats)]
 
 		reader, err := c.DecompressFormat(io.NopCloser(bytes.NewReader(data)), format)
 		if err == nil {

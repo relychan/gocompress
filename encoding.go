@@ -43,6 +43,13 @@ var (
 	ErrInvalidCompressionLevel = errors.New("invalid compression level")
 )
 
+// isNoOpFormat reports whether a format leaves data unchanged: the empty format
+// and identity, which Negotiate returns when no compression is wanted.
+// They are skipped wherever formats are applied, and never count as a layer.
+func isNoOpFormat(format CompressionFormat) bool {
+	return format == "" || format == EncodingIdentity
+}
+
 // formatAliases maps legacy names to their standard format.
 // RFC 9110 section 8.4.1.3 says x-gzip should be treated as gzip.
 var formatAliases = map[string]CompressionFormat{ //nolint:gochecknoglobals

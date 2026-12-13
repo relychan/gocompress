@@ -118,7 +118,7 @@ func (c Compressors) Compress(w io.Writer, data io.Reader, contentEncoding strin
 }
 
 // CompressFormat writes data to w, compressed with the formats in the order given.
-// Empty formats are skipped. With no formats, data is copied unchanged.
+// Empty and identity formats are skipped. With no other formats, data is copied unchanged.
 // It returns the number of uncompressed bytes read from data.
 func (c Compressors) CompressFormat(
 	w io.Writer,
@@ -136,7 +136,9 @@ func (c Compressors) CompressFormat(
 // NewWriter returns a writer that compresses with the formats in the order given,
 // and writes the result to w. Every layer streams into the next, so nothing is
 // buffered beyond each encoder's own window. Close must be called to write the
-// final blocks; it does not close w. With no formats, the writer passes data through.
+// final blocks; it does not close w. Empty and identity formats are skipped, so
+// the format from Negotiate can be passed as is. With no other formats, the
+// writer passes data through.
 func (c Compressors) NewWriter(w io.Writer, formats ...CompressionFormat) (io.WriteCloser, error) {
 	layers, err := c.validateFormats(formats)
 	if err != nil {
@@ -152,7 +154,7 @@ func (c Compressors) NewWriter(w io.Writer, formats ...CompressionFormat) (io.Wr
 	dst := w
 
 	for _, format := range slices.Backward(formats) {
-		if format == "" {
+		if isNoOpFormat(format) {
 			continue
 		}
 
@@ -192,7 +194,7 @@ func (c Compressors) Decompress(
 }
 
 // DecompressFormat returns a reader that decodes reader with the formats, removing
-// the last format first. Empty formats are skipped. With no formats, reader is
+// the last format first. Empty and identity formats are skipped. With no other formats, reader is
 // returned as is. Closing the result releases every decoder and closes reader.
 //
 // Some decoders (e.g. gzip) read the stream header immediately, so decoding may fail here.
@@ -227,7 +229,7 @@ func (c Compressors) DecompressFormat(
 	var current io.Reader = reader
 
 	for _, format := range slices.Backward(formats) {
-		if format == "" {
+		if isNoOpFormat(format) {
 			continue
 		}
 
@@ -258,7 +260,7 @@ func (c Compressors) DecompressFormat(
 
 // validateFormats checks every format before any encoder or decoder is created,
 // so an unsupported format or too many layers fail without allocating anything.
-// It returns the number of non-empty formats.
+// It returns the number of formats that encode, excluding empty and identity ones.
 func (c Compressors) validateFormats(formats []CompressionFormat) (int, error) {
 	err := c.checkEncodingLayers(formats)
 	if err != nil {
@@ -268,7 +270,7 @@ func (c Compressors) validateFormats(formats []CompressionFormat) (int, error) {
 	layers := 0
 
 	for _, format := range formats {
-		if format == "" {
+		if isNoOpFormat(format) {
 			continue
 		}
 

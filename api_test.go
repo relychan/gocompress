@@ -18,6 +18,8 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -428,4 +430,147 @@ func TestCompressorsNewWriter(t *testing.T) {
 			t.Errorf("NewWriter() error = %v, want %v", err, ErrUnsupportedCompressionFormat)
 		}
 	})
+}
+
+func TestIdentityIsNoOp(t *testing.T) {
+	c := NewCompressors(WithMaxEncodingLayers(1))
+	testData := "identity passes through"
+
+	t.Run("NewWriter", func(t *testing.T) {
+		var buf bytes.Buffer
+
+		writer, err := c.NewWriter(&buf, EncodingIdentity)
+		if err != nil {
+			t.Fatalf("NewWriter(identity) error: %v", err)
+		}
+
+		_, _ = io.WriteString(writer, testData)
+
+		if err := writer.Close(); err != nil {
+			t.Fatalf("Close() error: %v", err)
+		}
+
+		if buf.String() != testData {
+			t.Errorf("output = %q, want %q", buf.String(), testData)
+		}
+	})
+
+	t.Run("CompressFormat", func(t *testing.T) {
+		var buf bytes.Buffer
+
+		n, err := c.CompressFormat(&buf, strings.NewReader(testData), EncodingIdentity, "")
+		if err != nil || n != int64(len(testData)) || buf.String() != testData {
+			t.Errorf("CompressFormat(identity) = %d, %v, %q", n, err, buf.String())
+		}
+	})
+
+	t.Run("DecompressFormat", func(t *testing.T) {
+		original := io.NopCloser(strings.NewReader(testData))
+
+		reader, err := c.DecompressFormat(original, EncodingIdentity)
+		if err != nil {
+			t.Fatalf("DecompressFormat(identity) error: %v", err)
+		}
+
+		if reader != original {
+			t.Error("DecompressFormat(identity) did not return the reader as is")
+		}
+	})
+
+	t.Run("identity does not count as a layer", func(t *testing.T) {
+		formats := []CompressionFormat{EncodingIdentity, EncodingGzip, EncodingIdentity}
+
+		var buf bytes.Buffer
+		if _, err := c.CompressFormat(&buf, strings.NewReader(testData), formats...); err != nil {
+			t.Fatalf("CompressFormat(%v) error: %v", formats, err)
+		}
+
+		reader, err := c.DecompressFormat(io.NopCloser(&buf), formats...)
+		if err != nil {
+			t.Fatalf("DecompressFormat(%v) error: %v", formats, err)
+		}
+		defer reader.Close()
+
+		got, err := io.ReadAll(reader)
+		if err != nil || string(got) != testData {
+			t.Errorf("roundtrip = %q, %v", got, err)
+		}
+	})
+}
+
+// TestNegotiateThenNewWriter runs the handler documented in the README.
+func TestNegotiateThenNewWriter(t *testing.T) {
+	handler := func(w http.ResponseWriter, r *http.Request) {
+		format, ok := Default.Negotiate(r.Header.Get("Accept-Encoding"))
+		if !ok {
+			http.Error(w, "no acceptable encoding", http.StatusNotAcceptable)
+
+			return
+		}
+
+		if format != EncodingIdentity {
+			w.Header().Set("Content-Encoding", string(format))
+		}
+
+		writer, err := Default.NewWriter(w, format)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+
+			return
+		}
+		defer writer.Close()
+
+		_, _ = io.WriteString(writer, "hello")
+	}
+
+	tests := []struct {
+		accept       string
+		wantStatus   int
+		wantEncoding string
+	}{
+		{"", http.StatusOK, ""},
+		{"br", http.StatusOK, ""},
+		{"identity", http.StatusOK, ""},
+		{"gzip", http.StatusOK, "gzip"},
+		{"identity;q=0", http.StatusNotAcceptable, ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.accept, func(t *testing.T) {
+			request := httptest.NewRequest(http.MethodGet, "/", nil)
+			if tt.accept != "" {
+				request.Header.Set("Accept-Encoding", tt.accept)
+			}
+
+			recorder := httptest.NewRecorder()
+			handler(recorder, request)
+
+			response := recorder.Result()
+			defer response.Body.Close()
+
+			if response.StatusCode != tt.wantStatus {
+				t.Fatalf("status = %d, want %d: %s", response.StatusCode, tt.wantStatus, recorder.Body.String())
+			}
+
+			encoding := response.Header.Get("Content-Encoding")
+			if encoding != tt.wantEncoding {
+				t.Errorf("Content-Encoding = %q, want %q", encoding, tt.wantEncoding)
+			}
+
+			if tt.wantStatus != http.StatusOK {
+				return
+			}
+
+			body, err := Default.Decompress(response.Body, encoding)
+			if err != nil {
+				t.Fatalf("Decompress() error: %v", err)
+			}
+			defer body.Close()
+
+			got, err := io.ReadAll(body)
+			if err != nil || string(got) != "hello" {
+				t.Errorf("body = %q, %v; want %q", got, err, "hello")
+			}
+		})
+	}
 }

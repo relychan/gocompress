@@ -33,7 +33,8 @@ var (
 	ErrDecompressedSizeExceeded = errors.New("decompressed size exceeds the limit")
 )
 
-// checkEncodingLayers returns an error when formats has more non-empty entries than allowed.
+// checkEncodingLayers returns an error when formats has more real encodings than allowed.
+// Empty and identity formats do not count.
 func (c Compressors) checkEncodingLayers(formats []CompressionFormat) error {
 	if c.maxEncodingLayers <= 0 || len(formats) <= c.maxEncodingLayers {
 		return nil
@@ -42,7 +43,7 @@ func (c Compressors) checkEncodingLayers(formats []CompressionFormat) error {
 	layers := 0
 
 	for _, format := range formats {
-		if format != "" {
+		if !isNoOpFormat(format) {
 			layers++
 		}
 	}

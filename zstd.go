@@ -112,6 +112,10 @@ func (zc ZstdCompressor) NewReader(r io.Reader) (io.ReadCloser, error) {
 			zstd.WithDecoderMaxWindow(zstdMaxWindowSize),
 			// Decode synchronously, so one request cannot start several decoding goroutines.
 			zstd.WithDecoderConcurrency(1),
+			// Always stream. Otherwise inputs with Bytes() and Len() under 128 KiB, such as
+			// *bytes.Buffer, are fully decoded into memory up front, before
+			// WithMaxDecompressedSize can stop a decompression bomb.
+			zstd.WithDecodeBuffersBelow(0),
 		)
 		if err != nil {
 			return nil, err

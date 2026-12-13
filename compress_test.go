@@ -446,4 +446,3 @@ func TestDecompressErrorPropagation(t *testing.T) {
 		t.Fatal("Decompress() expected error for unsupported encoding, got nil")
 	}
 }
-

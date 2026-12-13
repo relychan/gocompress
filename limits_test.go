@@ -19,6 +19,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"io"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -240,5 +241,45 @@ func TestZstdRejectsLargeWindow(t *testing.T) {
 
 	if err == nil || !strings.Contains(err.Error(), "window size exceeded") {
 		t.Fatalf("expected a window size error for a 16 MiB window, got: %v", err)
+	}
+}
+
+// bufferBody is a ReadCloser that exposes Bytes and Len, like *bytes.Buffer.
+type bufferBody struct {
+	*bytes.Buffer
+}
+
+func (bufferBody) Close() error { return nil }
+
+func TestZstdBufferInputIsStreamed(t *testing.T) {
+	var bomb bytes.Buffer
+	if _, err := Default.CompressFormat(&bomb, bytes.NewReader(make([]byte, 64<<20)), EncodingZstd); err != nil {
+		t.Fatalf("CompressFormat() error: %v", err)
+	}
+
+	c := NewCompressors(WithMaxDecompressedSize(1 << 20))
+
+	var before, after runtime.MemStats
+
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+
+	reader, err := c.DecompressFormat(bufferBody{bytes.NewBuffer(bomb.Bytes())}, EncodingZstd)
+	if err != nil {
+		t.Fatalf("DecompressFormat() error: %v", err)
+	}
+	defer reader.Close()
+
+	n, err := io.Copy(io.Discard, reader)
+
+	runtime.ReadMemStats(&after)
+
+	if !errors.Is(err, ErrDecompressedSizeExceeded) || n != 1<<20 {
+		t.Fatalf("Copy() = %d, %v; want %d, %v", n, err, 1<<20, ErrDecompressedSizeExceeded)
+	}
+
+	// Decoding the whole 64 MiB in memory up front would allocate far more than this.
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > 32<<20 {
+		t.Errorf("decompressing allocated %d MiB; the input was not streamed", allocated>>20)
 	}
 }

@@ -8,6 +8,7 @@ linters:
     - depguard
     - wsl
     - gomodguard
+    - exhaustruct
   exclusions:
     # Mode of the generated files analysis.
     #

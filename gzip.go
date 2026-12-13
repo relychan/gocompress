@@ -37,12 +37,7 @@ func (gc GzipCompressor) NewWriter(w io.Writer) (io.WriteCloser, error) {
 
 // Compress the reader content with gzip encoding.
 func (gc GzipCompressor) Compress(w io.Writer, src io.Reader) (int64, error) {
-	zw := gzip.NewWriter(w)
-
-	size, err := io.Copy(zw, src)
-	_ = zw.Close()
-
-	return size, err
+	return copyAndClose(gzip.NewWriter(w), src)
 }
 
 // Decompress the reader content with gzip encoding.

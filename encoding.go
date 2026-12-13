@@ -34,8 +34,12 @@ const (
 	EncodingWildcard = "*"
 )
 
-// ErrUnsupportedCompressionFormat occurs when the compression format is not supported.
-var ErrUnsupportedCompressionFormat = errors.New("unsupported compression format")
+var (
+	// ErrUnsupportedCompressionFormat occurs when the compression format is not supported.
+	ErrUnsupportedCompressionFormat = errors.New("unsupported compression format")
+	// ErrInvalidQualityValue occurs when the q parameter is not a number between 0 and 1.
+	ErrInvalidQualityValue = errors.New("invalid quality value")
+)
 
 // CompressionEncoding represents the parsed compression encoding from string.
 type CompressionEncoding struct {
@@ -59,8 +63,10 @@ func (c Compressors) IsEncodingSupported(encoding string) bool {
 // ParseSupportedEncoding returns the supported encodings from the input string.
 // The priority order is determined by quality value, or the left-to-right order for the same weight in the header.
 // The server generally selects the first encoding listed that it also supports.
+// Encodings with q=0 are not acceptable and are left out.
+// The wildcard alone returns every supported format, most preferred first.
 // Return the first error if there is any.
-func (c Compressors) ParseSupportedEncoding( //nolint:cyclop,funlen
+func (c Compressors) ParseSupportedEncoding( //nolint:cyclop
 	encoding string,
 ) ([]CompressionFormat, error) {
 	encoding = strings.TrimSpace(encoding)
@@ -74,11 +80,7 @@ func (c Compressors) ParseSupportedEncoding( //nolint:cyclop,funlen
 	}
 
 	if encoding == EncodingWildcard {
-		return []CompressionFormat{
-			EncodingDeflate,
-			EncodingGzip,
-			EncodingZstd,
-		}, nil
+		return slices.Clone(c.preferred), nil
 	}
 
 	compressionFormat := CompressionFormat(encoding)
@@ -94,61 +96,14 @@ func (c Compressors) ParseSupportedEncoding( //nolint:cyclop,funlen
 	encodings := make([]CompressionEncoding, 0, len(parts))
 
 	for i, part := range parts {
-		if part == "" {
-			continue
+		enc, ok, partErr := c.parseEncodingPart(part, int32(i))
+		if partErr != nil && err == nil {
+			err = partErr
 		}
 
-		part = strings.TrimSpace(part)
-		if part == "" || part == EncodingIdentity || part == EncodingWildcard {
-			continue
-		}
-
-		partFormat := CompressionFormat(part)
-
-		_, ok := c.compressors[partFormat]
 		if ok {
-			encodings = append(encodings, CompressionEncoding{
-				Format:       partFormat,
-				QualityValue: 1,
-				Index:        int32(i),
-			})
-
-			continue
+			encodings = append(encodings, enc)
 		}
-
-		rawParams := strings.Split(part, ";")
-
-		enc := strings.TrimSpace(rawParams[0])
-		if enc == "" || enc == EncodingIdentity || enc == EncodingWildcard {
-			continue
-		}
-
-		partFormat = CompressionFormat(enc)
-
-		_, ok = c.compressors[partFormat]
-		if !ok {
-			if err == nil {
-				err = fmt.Errorf("%w: %s", ErrUnsupportedCompressionFormat, enc)
-			}
-
-			continue
-		}
-
-		quantity, qErr := parseQualityParam(rawParams[1:])
-		if qErr != nil && err == nil {
-			// Relax the parse error and make the priority lowest.
-			err = fmt.Errorf(
-				"failed to parse quantity value of compression format %s: %w",
-				enc,
-				err,
-			)
-		}
-
-		encodings = append(encodings, CompressionEncoding{
-			Format:       partFormat,
-			QualityValue: quantity,
-			Index:        int32(i),
-		})
 	}
 
 	slices.SortFunc(encodings, func(a, b CompressionEncoding) int {
@@ -172,11 +127,58 @@ func (c Compressors) ParseSupportedEncoding( //nolint:cyclop,funlen
 	return results, err
 }
 
+// parseEncodingPart parses one comma-separated item of an encoding header.
+// It reports false when the item should be left out of the results.
+// An error is still returned with a usable item when only its quality value is invalid.
+func (c Compressors) parseEncodingPart(
+	part string,
+	index int32,
+) (CompressionEncoding, bool, error) {
+	var zero CompressionEncoding
+
+	part = strings.TrimSpace(part)
+
+	rawParams := strings.Split(part, ";")
+
+	enc := strings.TrimSpace(rawParams[0])
+	if enc == "" || enc == EncodingIdentity || enc == EncodingWildcard {
+		return zero, false, nil
+	}
+
+	format := CompressionFormat(enc)
+
+	if _, ok := c.compressors[format]; !ok {
+		return zero, false, fmt.Errorf("%w: %s", ErrUnsupportedCompressionFormat, enc)
+	}
+
+	quality, err := parseQualityParam(rawParams[1:])
+	if err != nil {
+		// Relax the parse error and give the encoding the lowest priority.
+		return CompressionEncoding{
+			Format:       format,
+			QualityValue: -1,
+			Index:        index,
+		}, true, fmt.Errorf(
+			"failed to parse quality value of compression format %s: %w",
+			enc,
+			err,
+		)
+	}
+
+	// q=0 means "not acceptable".
+	if quality == 0 {
+		return zero, false, nil
+	}
+
+	return CompressionEncoding{
+		Format:       format,
+		QualityValue: quality,
+		Index:        index,
+	}, true, nil
+}
+
 func parseQualityParam(params []string) (float32, error) {
-	var (
-		quantity float64 = 1
-		err      error
-	)
+	var quality float64 = 1
 
 	for _, param := range params {
 		key, value, present := strings.Cut(param, "=")
@@ -185,17 +187,23 @@ func parseQualityParam(params []string) (float32, error) {
 		}
 
 		key = strings.TrimSpace(key)
-
 		value = strings.TrimSpace(value)
-		if !present || key != "q" || value == "" {
+
+		if key != "q" || value == "" {
 			continue
 		}
 
-		quantity, err = strconv.ParseFloat(value, 32)
+		q, err := strconv.ParseFloat(value, 32)
 		if err != nil {
 			return 0, err
 		}
+
+		if q < 0 || q > 1 {
+			return 0, fmt.Errorf("%w: %s", ErrInvalidQualityValue, value)
+		}
+
+		quality = q
 	}
 
-	return float32(quantity), nil
+	return float32(quality), nil
 }

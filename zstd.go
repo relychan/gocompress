@@ -24,6 +24,11 @@ import (
 const (
 	// EncodingZstd represents the Zstandard compression format.
 	EncodingZstd CompressionFormat = "zstd"
+
+	// zstdMaxWindowSize is the largest window allowed for the "zstd" content encoding.
+	// RFC 9659 requires encoders to stay within 8 MiB and lets decoders reject larger
+	// windows. Without it, a stream can make the decoder allocate up to 512 MiB.
+	zstdMaxWindowSize = 8 << 20
 )
 
 // ZstdCompressor implements the compression handler for zstandard encoding.
@@ -33,25 +38,27 @@ var _ Compressor = (*ZstdCompressor)(nil)
 
 // NewWriter will create a new compression encoder.
 func (zc ZstdCompressor) NewWriter(w io.Writer) (io.WriteCloser, error) {
-	return zstd.NewWriter(w)
+	return zstd.NewWriter(w, zstd.WithWindowSize(zstdMaxWindowSize))
 }
 
 // Compress the reader content with zstd encoding.
 func (zc ZstdCompressor) Compress(w io.Writer, src io.Reader) (int64, error) {
-	zw, err := zstd.NewWriter(w)
+	zw, err := zc.NewWriter(w)
 	if err != nil {
 		return 0, fmt.Errorf("failed to create the zstd writer: %w", err)
 	}
 
-	size, err := io.Copy(zw, src)
-	_ = zw.Close()
-
-	return size, err
+	return copyAndClose(zw, src)
 }
 
 // Decompress the reader content with zstd encoding.
 func (zc ZstdCompressor) Decompress(reader io.ReadCloser) (io.ReadCloser, error) {
-	compressionReader, err := zstd.NewReader(reader)
+	compressionReader, err := zstd.NewReader(
+		reader,
+		zstd.WithDecoderMaxWindow(zstdMaxWindowSize),
+		// Decode synchronously, so one request cannot start several decoding goroutines.
+		zstd.WithDecoderConcurrency(1),
+	)
 	if err != nil {
 		return nil, err
 	}

@@ -17,6 +17,7 @@ package gocompress
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -36,32 +37,51 @@ type Compressor interface {
 // Compressors is a general helper for web compression.
 type Compressors struct {
 	acceptEncoding string
-	compressors    map[CompressionFormat]Compressor
+	// preferred lists the supported formats, most preferred first.
+	preferred   []CompressionFormat
+	compressors map[CompressionFormat]Compressor
+	// maxEncodingLayers limits stacked encodings; 0 or less means no limit.
+	maxEncodingLayers int
+	// maxDecompressedSize limits decompressed output in bytes; 0 or less means no limit.
+	maxDecompressedSize int64
 }
 
 // NewCompressors create a Compressors instance.
-func NewCompressors() *Compressors {
+func NewCompressors(options ...Option) *Compressors {
 	compressors := map[CompressionFormat]Compressor{
 		EncodingGzip:    GzipCompressor{},
 		EncodingDeflate: DeflateCompressor{},
 		EncodingZstd:    ZstdCompressor{},
 	}
 
-	return &Compressors{
-		acceptEncoding: strings.Join([]string{
-			string(EncodingZstd),
-			string(EncodingGzip),
-			string(EncodingDeflate),
-		}, ", "),
-		compressors: compressors,
+	preferred := []CompressionFormat{EncodingZstd, EncodingGzip, EncodingDeflate}
+	names := make([]string, len(preferred))
+
+	for i, format := range preferred {
+		names[i] = string(format)
 	}
+
+	c := &Compressors{
+		acceptEncoding:      strings.Join(names, ", "),
+		preferred:           preferred,
+		compressors:         compressors,
+		maxEncodingLayers:   DefaultMaxEncodingLayers,
+		maxDecompressedSize: 0,
+	}
+
+	for _, option := range options {
+		option(c)
+	}
+
+	return c
 }
 
 // Compress and writes compressed data by a raw content encoding value.
 // When multiple encodings are used, the client must encode the data in the order listed in the header.
 // For example, Content-Encoding: deflate, gzip means the data was first deflated, then gzipped.
+// It returns the number of uncompressed bytes read from data.
 func (c Compressors) Compress(w io.Writer, data io.Reader, encoding string) (int64, error) {
-	formats, err := c.ParseSupportedEncoding(encoding)
+	formats, err := c.parseContentEncoding(encoding)
 	if err != nil {
 		return 0, err
 	}
@@ -70,6 +90,7 @@ func (c Compressors) Compress(w io.Writer, data io.Reader, encoding string) (int
 }
 
 // CompressFormat and writes compressed data by a compression format enum.
+// It returns the number of uncompressed bytes read from data.
 func (c Compressors) CompressFormat(
 	w io.Writer,
 	data io.Reader,
@@ -77,6 +98,11 @@ func (c Compressors) CompressFormat(
 ) (int64, error) {
 	if len(formats) == 0 {
 		return io.Copy(w, data)
+	}
+
+	err := c.checkEncodingLayers(formats)
+	if err != nil {
+		return 0, err
 	}
 
 	// Benchmarks prove that the performance of synchronous compression is
@@ -92,8 +118,10 @@ func (c Compressors) CompressFormat(
 // When multiple encodings are used, the client must decode the data in the reverse order to that listed in the header.
 // For example, Content-Encoding: deflate, gzip means the data was first deflated, then gzipped.
 // To decode, you must gunzip first, then inflate.
+// If the encoding cannot be parsed, an error is returned and reader is left open.
+// See DecompressFormat for the error behavior after parsing.
 func (c Compressors) Decompress(reader io.ReadCloser, encoding string) (io.ReadCloser, error) {
-	formats, err := c.ParseSupportedEncoding(encoding)
+	formats, err := c.parseContentEncoding(encoding)
 	if err != nil {
 		return nil, err
 	}
@@ -102,34 +130,63 @@ func (c Compressors) Decompress(reader io.ReadCloser, encoding string) (io.ReadC
 }
 
 // DecompressFormat reads and decompresses the reader with a compression format.
-// Because the compression is lazy, the original reader should be closed on error.
+// Some decoders (e.g. gzip) read the stream header eagerly, so decoding may fail here.
+// When an error is returned, reader and any decoders already created are closed.
+// The number of formats is limited by WithMaxEncodingLayers, and the decompressed
+// size by WithMaxDecompressedSize.
 func (c Compressors) DecompressFormat(
 	reader io.ReadCloser,
 	formats ...CompressionFormat,
 ) (io.ReadCloser, error) {
-	var (
-		result = reader
-		err    error
-	)
+	err := c.checkEncodingLayers(formats)
+	if err != nil {
+		_ = reader.Close()
 
-	for _, v := range slices.Backward(formats) {
-		format := v
+		return nil, err
+	}
+
+	result := reader
+
+	for _, format := range slices.Backward(formats) {
 		if format == "" {
 			continue
 		}
 
 		compressor, ok := c.compressors[format]
 		if !ok {
+			_ = result.Close()
+
 			return nil, fmt.Errorf("%w: %s", ErrUnsupportedCompressionFormat, format)
 		}
 
-		result, err = compressor.Decompress(result)
+		next, err := compressor.Decompress(result)
 		if err != nil {
+			_ = result.Close()
+
 			return nil, err
 		}
+
+		result = next
+	}
+
+	if c.maxDecompressedSize > 0 && result != reader {
+		return &limitedReadCloser{
+			reader:    result,
+			remaining: c.maxDecompressedSize,
+			err:       nil,
+		}, nil
 	}
 
 	return result, nil
+}
+
+// parseContentEncoding parses a Content-Encoding value, in which the wildcard is not valid.
+func (c Compressors) parseContentEncoding(encoding string) ([]CompressionFormat, error) {
+	if strings.TrimSpace(encoding) == EncodingWildcard {
+		return nil, fmt.Errorf("%w: %s", ErrUnsupportedCompressionFormat, EncodingWildcard)
+	}
+
+	return c.ParseSupportedEncoding(encoding)
 }
 
 func (c Compressors) compressMultipleFormats(
@@ -137,29 +194,34 @@ func (c Compressors) compressMultipleFormats(
 	data io.Reader,
 	formats []CompressionFormat,
 ) (int64, error) {
+	compressors, err := c.lookupCompressors(formats)
+	if err != nil {
+		return 0, err
+	}
+
 	pr, pw := io.Pipe()
 
 	var writer io.Writer = pw
 
-	closers := make([]io.Closer, 0, len(formats))
+	closers := make([]io.Closer, 0, len(compressors))
 
-	closeFunc := func() {
+	// Close from the top-level writer down, so each layer flushes into the next one.
+	closeAll := func() error {
+		var errs []error
+
 		for _, v := range slices.Backward(closers) {
-			_ = v.Close()
+			errs = append(errs, v.Close())
 		}
+
+		return errors.Join(errs...)
 	}
 
-	for _, v := range slices.Backward(formats) {
-		format := v
-
-		compressor, ok := c.compressors[format]
-		if !ok {
-			return 0, fmt.Errorf("%w: %s", ErrUnsupportedCompressionFormat, format)
-		}
-
+	for _, compressor := range slices.Backward(compressors) {
 		cw, err := compressor.NewWriter(writer)
 		if err != nil {
-			closeFunc()
+			_ = closeAll()
+			_ = pr.Close()
+			_ = pw.Close()
 
 			return 0, err
 		}
@@ -168,26 +230,22 @@ func (c Compressors) compressMultipleFormats(
 		writer = cw
 	}
 
-	if len(closers) == 0 {
-		_ = pr.Close()
-		_ = pw.Close()
-
-		return io.Copy(w, data)
-	}
+	readCount := make(chan int64, 1)
 
 	go func() {
-		_, err := io.Copy(writer, data)
+		n, err := io.Copy(writer, data)
 
-		closeFunc()
+		_ = pw.CloseWithError(errors.Join(err, closeAll()))
 
-		_ = pw.CloseWithError(err)
+		readCount <- n
 	}()
 
-	written, err := io.Copy(w, pr)
+	_, err = io.Copy(w, pr)
 
-	_ = pr.Close()
+	// Unblock the goroutine if the copy to w stopped early, then wait for it to exit.
+	_ = pr.CloseWithError(err)
 
-	return written, err
+	return <-readCount, err
 }
 
 func (c Compressors) compressMultipleFormatsSync(
@@ -195,32 +253,71 @@ func (c Compressors) compressMultipleFormatsSync(
 	data io.Reader,
 	formats []CompressionFormat,
 ) (int64, error) {
-	for i := range len(formats) - 1 {
-		format := formats[i]
+	compressors, err := c.lookupCompressors(formats)
+	if err != nil {
+		return 0, err
+	}
 
+	var (
+		readCount int64
+		src       = data
+	)
+
+	for i, compressor := range compressors {
+		dst := w
+
+		var buf *bytes.Buffer
+
+		if i < len(compressors)-1 {
+			buf = new(bytes.Buffer)
+			dst = buf
+		}
+
+		n, err := compressor.Compress(dst, src)
+		if i == 0 {
+			readCount = n
+		}
+
+		if err != nil {
+			return readCount, err
+		}
+
+		if buf != nil {
+			src = buf
+		}
+	}
+
+	return readCount, nil
+}
+
+// lookupCompressors resolves every format before any work starts, so an
+// unsupported format fails without leaving encoders open.
+func (c Compressors) lookupCompressors(formats []CompressionFormat) ([]Compressor, error) {
+	compressors := make([]Compressor, len(formats))
+
+	for i, format := range formats {
 		compressor, ok := c.compressors[format]
 		if !ok {
-			return 0, fmt.Errorf("%w: %s", ErrUnsupportedCompressionFormat, format)
+			return nil, fmt.Errorf("%w: %s", ErrUnsupportedCompressionFormat, format)
 		}
 
-		buf := new(bytes.Buffer)
-
-		_, err := compressor.Compress(buf, data)
-		if err != nil {
-			return 0, err
-		}
-
-		data = buf
+		compressors[i] = compressor
 	}
 
-	lastFormat := formats[len(formats)-1]
+	return compressors, nil
+}
 
-	compressor, ok := c.compressors[lastFormat]
-	if !ok {
-		return 0, fmt.Errorf("%w: %s", ErrUnsupportedCompressionFormat, lastFormat)
+// copyAndClose copies src into wc, then closes wc to flush the final block.
+// It returns the number of bytes read from src and the first error.
+func copyAndClose(wc io.WriteCloser, src io.Reader) (int64, error) {
+	n, err := io.Copy(wc, src)
+	closeErr := wc.Close()
+
+	if err != nil {
+		return n, err
 	}
 
-	return compressor.Compress(w, data)
+	return n, closeErr
 }
 
 type readCloserWrapper struct {
@@ -228,10 +325,11 @@ type readCloserWrapper struct {
 	OriginalReader    io.ReadCloser
 }
 
+// Close releases the decoder first, then the reader it was decoding from.
 func (rcw readCloserWrapper) Close() error {
-	_ = rcw.OriginalReader.Close()
+	decoderErr := rcw.CompressionReader.Close()
 
-	return rcw.CompressionReader.Close()
+	return errors.Join(decoderErr, rcw.OriginalReader.Close())
 }
 
 func (rcw readCloserWrapper) Read(p []byte) (int, error) {

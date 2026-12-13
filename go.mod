@@ -1,5 +1,5 @@
 module github.com/relychan/gocompress
 
-go 1.26
+go 1.27
 
-require github.com/klauspost/compress v1.18.6
+require github.com/klauspost/compress v1.20.5

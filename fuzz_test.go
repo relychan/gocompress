@@ -19,6 +19,7 @@ import (
 	"errors"
 	"io"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -299,6 +300,33 @@ func FuzzStreamingWriter(f *testing.F) {
 		got, err := io.ReadAll(reader)
 		if err != nil || !bytes.Equal(got, data) {
 			t.Fatalf("streaming roundtrip with %v: got %d bytes, %v; want %d bytes", formats, len(got), err, len(data))
+		}
+	})
+}
+
+func FuzzParseQValue(f *testing.F) {
+	for _, seed := range []string{"", "0", "0.5", "1", "1.000", "1.001", "0.1234", "NaN", "5e-1", ".5", "0x1p-1"} {
+		f.Add(seed)
+	}
+
+	f.Fuzz(func(t *testing.T, value string) {
+		got, err := parseQValue(value)
+		if err != nil {
+			if !errors.Is(err, ErrInvalidQualityValue) {
+				t.Fatalf("parseQValue(%q) returned an unexpected error: %v", value, err)
+			}
+
+			return
+		}
+
+		// Every accepted value is a plain decimal between 0 and 1 that ParseFloat agrees with.
+		want, parseErr := strconv.ParseFloat(value, 32)
+		if parseErr != nil || got < 0 || got > 1 || got != float32(want) {
+			t.Fatalf("parseQValue(%q) = %v; ParseFloat gives %v, %v", value, got, want, parseErr)
+		}
+
+		if strings.ContainsAny(value, "+-eExXpPnNiI ") {
+			t.Fatalf("parseQValue(%q) accepted a value outside the q-value grammar", value)
 		}
 	})
 }

@@ -18,7 +18,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strconv"
 	"strings"
 )
 
@@ -57,14 +56,61 @@ var formatAliases = map[string]CompressionFormat{ //nolint:gochecknoglobals
 }
 
 // normalizeFormat trims and lower-cases a format name and resolves aliases.
+// HTTP tokens are ASCII, so only spaces and tabs are trimmed and only ASCII
+// letters are lower-cased: Unicode case mapping would let, for example, the
+// Kelvin sign (U+212A) match an ASCII "k".
 func normalizeFormat(name string) CompressionFormat {
-	name = strings.ToLower(strings.TrimSpace(name))
+	name = asciiLower(strings.Trim(name, " \t"))
 
 	if alias, ok := formatAliases[name]; ok {
 		return alias
 	}
 
 	return CompressionFormat(name)
+}
+
+// asciiLower lower-cases ASCII letters only. It does not allocate when there is nothing to change.
+func asciiLower(s string) string {
+	upper := strings.IndexFunc(s, func(r rune) bool { return r >= 'A' && r <= 'Z' })
+	if upper < 0 {
+		return s
+	}
+
+	b := []byte(s)
+
+	for i := upper; i < len(b); i++ {
+		if b[i] >= 'A' && b[i] <= 'Z' {
+			b[i] += 'a' - 'A'
+		}
+	}
+
+	return string(b)
+}
+
+// isToken reports whether s is an HTTP token (RFC 9110 section 5.6.2), the syntax
+// of content-coding names. Anything else, such as ",", ";", spaces or non-ASCII
+// characters, would be split or rejected when headers are parsed.
+func isToken(s string) bool {
+	if s == "" {
+		return false
+	}
+
+	for i := range len(s) {
+		if !isTokenChar(s[i]) {
+			return false
+		}
+	}
+
+	return true
+}
+
+func isTokenChar(c byte) bool {
+	switch {
+	case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		return true
+	default:
+		return strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0
+	}
 }
 
 // Negotiate picks the format to compress a response with, from a request's
@@ -208,33 +254,62 @@ func (c Compressors) ParseContentEncoding(contentEncoding string) ([]Compression
 	return formats, nil
 }
 
+// parseQualityParam returns the q-value from the parameters of an Accept-Encoding
+// item, or 1 when there is none. Other parameters are ignored.
 func parseQualityParam(params []string) (float32, error) {
-	var quality float64 = 1
+	var quality float32 = 1
 
 	for _, param := range params {
-		key, value, present := strings.Cut(param, "=")
-		if !present {
+		key, value, hasValue := strings.Cut(param, "=")
+		if !strings.EqualFold(strings.TrimSpace(key), "q") {
 			continue
 		}
 
-		key = strings.TrimSpace(key)
-		value = strings.TrimSpace(value)
-
-		if !strings.EqualFold(key, "q") || value == "" {
-			continue
+		if !hasValue {
+			return 0, fmt.Errorf("%w: q without a value", ErrInvalidQualityValue)
 		}
 
-		q, err := strconv.ParseFloat(value, 32)
+		q, err := parseQValue(strings.TrimSpace(value))
 		if err != nil {
 			return 0, err
-		}
-
-		if q < 0 || q > 1 {
-			return 0, fmt.Errorf("%w: %s", ErrInvalidQualityValue, value)
 		}
 
 		quality = q
 	}
 
-	return float32(quality), nil
+	return quality, nil
+}
+
+// parseQValue parses a q-value with the grammar of RFC 9110 section 12.4.2:
+//
+//	qvalue = ( "0" [ "." 0*3DIGIT ] ) / ( "1" [ "." 0*3("0") ] )
+//
+// strconv.ParseFloat is not used, because it accepts values HTTP does not allow,
+// such as "", "NaN", ".5", "+0.5", "5e-1", "0x1p-1" and more than three decimals.
+func parseQValue(value string) (float32, error) {
+	const (
+		// Count in thousandths, so equal q-values always compare equal.
+		scale       = 1000
+		maxDecimals = 3
+	)
+
+	whole, fraction, _ := strings.Cut(value, ".")
+	if (whole != "0" && whole != "1") || len(fraction) > maxDecimals {
+		return 0, fmt.Errorf("%w: %q", ErrInvalidQualityValue, value)
+	}
+
+	thousandths := int(whole[0]-'0') * scale
+	place := scale
+
+	for _, digit := range []byte(fraction) {
+		// After "1", only zeros are allowed: the maximum is 1.000.
+		if digit < '0' || digit > '9' || (whole == "1" && digit != '0') {
+			return 0, fmt.Errorf("%w: %q", ErrInvalidQualityValue, value)
+		}
+
+		place /= 10
+		thousandths += int(digit-'0') * place
+	}
+
+	return float32(thousandths) / scale, nil
 }

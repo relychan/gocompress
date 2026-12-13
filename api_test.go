@@ -56,6 +56,21 @@ func TestNegotiate(t *testing.T) {
 		{"gzip;q=2", EncodingIdentity, true},
 		{"gzip;q=-1, deflate;q=0.1", EncodingDeflate, true},
 		{"gzip;q=0.000, deflate;q=0.5", EncodingDeflate, true},
+		// Values outside the RFC 9110 q-value grammar are invalid, so their items are ignored.
+		{"gzip;q=, deflate;q=0.5", EncodingDeflate, true},
+		{"gzip;q, deflate;q=0.5", EncodingDeflate, true},
+		{"gzip;q=NaN, deflate;q=0.5", EncodingDeflate, true},
+		{"gzip;q=0x1p-1, deflate;q=0.4", EncodingDeflate, true},
+		{"gzip;q=5e-1, deflate;q=0.4", EncodingDeflate, true},
+		{"gzip;q=+0.5, deflate;q=0.4", EncodingDeflate, true},
+		{"gzip;q=.5, deflate;q=0.4", EncodingDeflate, true},
+		{"gzip;q=1.001, deflate;q=0.5", EncodingDeflate, true},
+		{"gzip;q=0.0001, deflate;q=0.00005", EncodingIdentity, true},
+		{"identity;q=NaN", EncodingIdentity, true},
+		{"gzip;q=1.000, deflate;q=0.999", EncodingGzip, true},
+		{"gzip;q=0., deflate;q=0.5", EncodingDeflate, true},
+		// Other parameters are ignored.
+		{"gzip;level=9, deflate;q=0.5", EncodingGzip, true},
 		// Nothing registered is acceptable, but identity still is.
 		{"br", EncodingIdentity, true},
 		{"gzip;q=0", EncodingIdentity, true},
@@ -218,6 +233,19 @@ func TestWithCompressorPanics(t *testing.T) {
 		{"identity", xorCompressor{}},
 		{"*", xorCompressor{}},
 		{"xor", nil},
+		// Not HTTP tokens.
+		{"br;q=1", xorCompressor{}},
+		{"foo,bar", xorCompressor{}},
+		{"a b", xorCompressor{}},
+		{"x\"y", xorCompressor{}},
+		{"x(y)", xorCompressor{}},
+		{"x/y", xorCompressor{}},
+		{"x@y", xorCompressor{}},
+		{"x=y", xorCompressor{}},
+		{"x\x00y", xorCompressor{}},
+		{"x\ny", xorCompressor{}},
+		{"ü", xorCompressor{}},
+		{"x-\u212Az", xorCompressor{}},
 	} {
 		t.Run(string(tt.format), func(t *testing.T) {
 			defer func() {
@@ -572,5 +600,88 @@ func TestNegotiateThenNewWriter(t *testing.T) {
 				t.Errorf("body = %q, %v; want %q", got, err, "hello")
 			}
 		})
+	}
+}
+
+func TestParseQValue(t *testing.T) {
+	valid := map[string]float32{
+		"0": 0, "0.": 0, "0.5": 0.5, "0.05": 0.05, "0.123": 0.123, "0.999": 0.999,
+		"1": 1, "1.": 1, "1.0": 1, "1.000": 1,
+	}
+
+	for value, want := range valid {
+		got, err := parseQValue(value)
+		if err != nil || got != want {
+			t.Errorf("parseQValue(%q) = %v, %v; want %v", value, got, err, want)
+		}
+	}
+
+	for _, value := range []string{
+		"", " ", "2", "1.5", "1.001", "1.0000", "0.1234", "-0", "+1", ".5", "0,5",
+		"00", "01", "0..5", "0.5.", "0x1", "1e0", "5e-1", "NaN", "Inf", "infinity", "0.5 ",
+	} {
+		if got, err := parseQValue(value); !errors.Is(err, ErrInvalidQualityValue) {
+			t.Errorf("parseQValue(%q) = %v, %v; want %v", value, got, err, ErrInvalidQualityValue)
+		}
+	}
+}
+
+func TestWithCompressorAcceptsTokens(t *testing.T) {
+	// Every tchar from RFC 9110 section 5.6.2, plus case and surrounding spaces.
+	name := CompressionFormat(" \tX-Codec_v1.2+!#$%&'^`|~ ")
+	c := NewCompressors(WithCompressor(name, xorCompressor{}))
+
+	const want = "x-codec_v1.2+!#$%&'^`|~"
+	if !c.Supports(want) {
+		t.Fatalf("Supports(%q) = false; registered formats: %v", want, c.Formats())
+	}
+
+	if got, _ := c.Negotiate(want); got != want {
+		t.Errorf("Negotiate(%q) = %q", want, got)
+	}
+
+	if formats, err := c.ParseContentEncoding(want + ", gzip"); err != nil || len(formats) != 2 {
+		t.Errorf("ParseContentEncoding() = %v, %v", formats, err)
+	}
+}
+
+func TestFormatNamesAreASCII(t *testing.T) {
+	c := NewCompressors(WithCompressor("x-kz", xorCompressor{}))
+
+	// The Kelvin sign lower-cases to an ASCII "k" with Unicode case mapping.
+	if formats, err := c.ParseContentEncoding("X-\u212AZ"); err == nil {
+		t.Errorf("ParseContentEncoding(Kelvin sign) = %v; want an error", formats)
+	}
+
+	if got, _ := c.Negotiate("x-\u212Az"); got != EncodingIdentity {
+		t.Errorf("Negotiate(Kelvin sign) = %q, want identity", got)
+	}
+
+	// Only spaces and tabs surround header values; other Unicode spaces are not trimmed.
+	if _, err := c.ParseContentEncoding("\u00a0gzip"); err == nil {
+		t.Error("ParseContentEncoding(no-break space) succeeded; want an error")
+	}
+
+	if formats, err := c.ParseContentEncoding("\tX-KZ "); err != nil || len(formats) != 1 || formats[0] != "x-kz" {
+		t.Errorf("ParseContentEncoding(tab and upper case) = %v, %v", formats, err)
+	}
+}
+
+func TestASCIILower(t *testing.T) {
+	for in, want := range map[string]string{
+		"":          "",
+		"gzip":      "gzip",
+		"GZip":      "gzip",
+		"X-GZIP":    "x-gzip",
+		"\u212A":    "\u212A",
+		"ÄB\u0130c": "Äb\u0130c",
+	} {
+		if got := asciiLower(in); got != want {
+			t.Errorf("asciiLower(%q) = %q, want %q", in, got, want)
+		}
+	}
+
+	if allocs := testing.AllocsPerRun(100, func() { _ = asciiLower("gzip") }); allocs != 0 {
+		t.Errorf("asciiLower allocated %v times for a lower-case name", allocs)
 	}
 }

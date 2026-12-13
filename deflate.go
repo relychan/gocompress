@@ -15,63 +15,83 @@
 package gocompress
 
 import (
+	"fmt"
 	"io"
 	"sync"
 
 	"github.com/klauspost/compress/flate"
 )
 
-const (
-	// EncodingDeflate represents the deflate compression format.
-	EncodingDeflate CompressionFormat = "deflate"
-)
+// EncodingDeflate represents the deflate compression format.
+const EncodingDeflate CompressionFormat = "deflate"
 
-// DeflateCompressor implements the compression handler for deflate encoding.
-// Encoders and decoders are pooled, so close every writer and reader it returns.
-type DeflateCompressor struct{}
+// DeflateCompressor compresses with deflate. The zero value uses the default level;
+// use NewDeflateCompressor for another level. Encoders and decoders are pooled, so
+// close every writer and reader it returns, and do not use them after Close.
+type DeflateCompressor struct {
+	writers *writerPool[*flate.Writer]
+}
 
 var _ Compressor = (*DeflateCompressor)(nil)
 
 //nolint:gochecknoglobals // Encoders and decoders are shared across calls.
 var (
-	deflateWriterPool = newWriterPool(
-		func(w io.Writer) (*flate.Writer, error) {
-			return flate.NewWriter(w, flate.DefaultCompression)
-		},
-	)
-	deflateReaderPool sync.Pool
+	defaultDeflateWriters = newDeflateWriterPool(flate.DefaultCompression)
+	deflateReaderPool     sync.Pool
 )
 
-// NewWriter will create a new compression encoder.
-// Closing it returns the encoder to a pool, so it must not be used afterwards.
-func (dc DeflateCompressor) NewWriter(w io.Writer) (io.WriteCloser, error) {
-	return deflateWriterPool.Get(w)
+func newDeflateWriterPool(level int) *writerPool[*flate.Writer] {
+	return newWriterPool(func(w io.Writer) (*flate.Writer, error) {
+		return flate.NewWriter(w, level)
+	})
 }
 
-// Compress the reader content with deflate encoding.
-func (dc DeflateCompressor) Compress(w io.Writer, src io.Reader) (int64, error) {
-	fw, err := dc.NewWriter(w)
+// NewDeflateCompressor returns a deflate compressor with a compression level from
+// flate.HuffmanOnly (-2) to flate.BestCompression (9), or flate.DefaultCompression (-1).
+// Register it with WithCompressor(EncodingDeflate, compressor).
+func NewDeflateCompressor(level int) (DeflateCompressor, error) {
+	writers := newDeflateWriterPool(level)
+
+	// Create the first encoder now, to validate the level.
+	writer, err := writers.Get(io.Discard)
 	if err != nil {
-		return 0, err
+		return DeflateCompressor{
+			writers: nil,
+		}, fmt.Errorf(
+			"%w: %w",
+			ErrInvalidCompressionLevel,
+			err,
+		)
 	}
 
-	return copyAndClose(fw, src)
+	_ = writer.Close()
+
+	return DeflateCompressor{writers: writers}, nil
 }
 
-// Decompress the reader content with deflate encoding.
-func (dc DeflateCompressor) Decompress(reader io.ReadCloser) (io.ReadCloser, error) {
+// NewWriter returns a deflate encoder that writes to w.
+func (dc DeflateCompressor) NewWriter(w io.Writer) (io.WriteCloser, error) {
+	if dc.writers == nil {
+		return defaultDeflateWriters.Get(w)
+	}
+
+	return dc.writers.Get(w)
+}
+
+// NewReader returns a deflate decoder that reads from r.
+func (dc DeflateCompressor) NewReader(r io.Reader) (io.ReadCloser, error) {
 	fr, ok := deflateReaderPool.Get().(io.ReadCloser)
 	if ok {
 		// Readers from flate.NewReader always implement flate.Resetter.
-		err := fr.(flate.Resetter).Reset(reader, nil) //nolint:forcetypeassert
+		err := fr.(flate.Resetter).Reset(r, nil) //nolint:forcetypeassert
 		if err != nil {
 			return nil, err
 		}
 	} else {
-		fr = flate.NewReader(reader)
+		fr = flate.NewReader(r)
 	}
 
-	return newPooledReader(fr, reader, func() {
+	return newPooledReader(fr, func() {
 		deflateReaderPool.Put(fr)
 	}), nil
 }

@@ -22,16 +22,16 @@ import (
 	"strings"
 )
 
-// CompressionFormat represents a compression format enumeration.
+// CompressionFormat is the name of a content coding, such as "gzip".
 type CompressionFormat string
 
 const (
-	// EncodingIdentity indicates the identity function (that is, without modification or compression).
-	// This value is always considered as acceptable, even if omitted.
-	EncodingIdentity = "identity"
-	// EncodingWildcard matches any content encoding not already listed in the header.
-	// This is the default value if the header is not present.
-	EncodingWildcard = "*"
+	// EncodingIdentity means no encoding. It is always acceptable in Accept-Encoding
+	// unless excluded with q=0, and is ignored in Content-Encoding.
+	EncodingIdentity CompressionFormat = "identity"
+	// EncodingWildcard matches, in Accept-Encoding, any encoding not listed on its own.
+	// It is not valid in Content-Encoding.
+	EncodingWildcard CompressionFormat = "*"
 )
 
 var (
@@ -39,142 +39,166 @@ var (
 	ErrUnsupportedCompressionFormat = errors.New("unsupported compression format")
 	// ErrInvalidQualityValue occurs when the q parameter is not a number between 0 and 1.
 	ErrInvalidQualityValue = errors.New("invalid quality value")
+	// ErrInvalidCompressionLevel occurs when a compressor is created with an unsupported level.
+	ErrInvalidCompressionLevel = errors.New("invalid compression level")
 )
 
-// CompressionEncoding represents the parsed compression encoding from string.
-type CompressionEncoding struct {
-	Format       CompressionFormat
-	QualityValue float32
-	Index        int32
+// formatAliases maps legacy names to their standard format.
+// RFC 9110 section 8.4.1.3 says x-gzip should be treated as gzip.
+var formatAliases = map[string]CompressionFormat{ //nolint:gochecknoglobals
+	"x-gzip": EncodingGzip,
 }
 
-// AcceptEncoding returns the Accept-Encoding header with supported compression encodings.
-func (c Compressors) AcceptEncoding() string {
-	return c.acceptEncoding
+// normalizeFormat trims and lower-cases a format name and resolves aliases.
+func normalizeFormat(name string) CompressionFormat {
+	name = strings.ToLower(strings.TrimSpace(name))
+
+	if alias, ok := formatAliases[name]; ok {
+		return alias
+	}
+
+	return CompressionFormat(name)
 }
 
-// IsEncodingSupported checks if the input encoding is supported.
-func (c Compressors) IsEncodingSupported(encoding string) bool {
-	results, _ := c.ParseSupportedEncoding(encoding)
+// Negotiate picks the format to compress a response with, from a request's
+// Accept-Encoding value, following RFC 9110 section 12.5.3:
+//   - The format with the highest q-value wins. Ties go to the order of Formats,
+//     not the order in the header, which carries no meaning.
+//   - "*" sets the q-value of every registered format not listed on its own.
+//   - Formats with q=0, unregistered formats and items with an invalid q-value are ignored.
+//   - EncodingIdentity is returned when no format is acceptable, or when identity is
+//     listed with a higher q-value than every format. An empty value also returns it.
+//
+// It returns false only when nothing is acceptable, not even identity
+// (e.g. "identity;q=0" or "*;q=0"); a server should then respond with 406 Not
+// Acceptable or send the body unencoded anyway.
+func (c Compressors) Negotiate(acceptEncoding string) (CompressionFormat, bool) {
+	if strings.TrimSpace(acceptEncoding) == "" {
+		return EncodingIdentity, true
+	}
 
-	return len(results) > 0
+	accepted := c.parseAcceptEncoding(acceptEncoding)
+	best, bestQuality := accepted.best()
+
+	switch {
+	case best >= 0 && accepted.identity <= bestQuality:
+		return c.preferred[best], true
+	case accepted.identity > 0:
+		return EncodingIdentity, true
+	case accepted.identity == qualityUnset && accepted.wildcard != 0:
+		// Identity is acceptable unless excluded explicitly or by "*;q=0".
+		return EncodingIdentity, true
+	default:
+		return "", false
+	}
 }
 
-// ParseSupportedEncoding returns the supported encodings from the input string.
-// The priority order is determined by quality value, or the left-to-right order for the same weight in the header.
-// The server generally selects the first encoding listed that it also supports.
-// Encodings with q=0 are not acceptable and are left out.
-// The wildcard alone returns every supported format, most preferred first.
-// Return the first error if there is any.
-func (c Compressors) ParseSupportedEncoding( //nolint:cyclop
-	encoding string,
-) ([]CompressionFormat, error) {
-	encoding = strings.TrimSpace(encoding)
-	if encoding == "" {
-		return nil, nil
-	}
+// qualityUnset marks a format that the Accept-Encoding value does not list.
+const qualityUnset = -1
 
-	encoding = strings.ToLower(encoding)
-	if encoding == EncodingIdentity {
-		return nil, nil
-	}
-
-	if encoding == EncodingWildcard {
-		return slices.Clone(c.preferred), nil
-	}
-
-	compressionFormat := CompressionFormat(encoding)
-
-	_, ok := c.compressors[compressionFormat]
-	if ok {
-		return []CompressionFormat{compressionFormat}, nil
-	}
-
-	var err error
-
-	parts := strings.Split(encoding, ",")
-	encodings := make([]CompressionEncoding, 0, len(parts))
-
-	for i, part := range parts {
-		enc, ok, partErr := c.parseEncodingPart(part, int32(i))
-		if partErr != nil && err == nil {
-			err = partErr
-		}
-
-		if ok {
-			encodings = append(encodings, enc)
-		}
-	}
-
-	slices.SortFunc(encodings, func(a, b CompressionEncoding) int {
-		if a.QualityValue == b.QualityValue {
-			return int(a.Index - b.Index)
-		}
-
-		if a.QualityValue < b.QualityValue {
-			return 1
-		}
-
-		return -1
-	})
-
-	results := make([]CompressionFormat, len(encodings))
-
-	for i, enc := range encodings {
-		results[i] = enc.Format
-	}
-
-	return results, err
+// acceptedQualities holds the q-values from an Accept-Encoding value.
+type acceptedQualities struct {
+	// formats follows the order of Compressors.preferred.
+	formats  []float32
+	wildcard float32
+	identity float32
 }
 
-// parseEncodingPart parses one comma-separated item of an encoding header.
-// It reports false when the item should be left out of the results.
-// An error is still returned with a usable item when only its quality value is invalid.
-func (c Compressors) parseEncodingPart(
-	part string,
-	index int32,
-) (CompressionEncoding, bool, error) {
-	var zero CompressionEncoding
-
-	part = strings.TrimSpace(part)
-
-	rawParams := strings.Split(part, ";")
-
-	enc := strings.TrimSpace(rawParams[0])
-	if enc == "" || enc == EncodingIdentity || enc == EncodingWildcard {
-		return zero, false, nil
+func (c Compressors) parseAcceptEncoding(acceptEncoding string) acceptedQualities {
+	accepted := acceptedQualities{
+		formats:  make([]float32, len(c.preferred)),
+		wildcard: qualityUnset,
+		identity: qualityUnset,
 	}
 
-	format := CompressionFormat(enc)
-
-	if _, ok := c.compressors[format]; !ok {
-		return zero, false, fmt.Errorf("%w: %s", ErrUnsupportedCompressionFormat, enc)
+	for i := range accepted.formats {
+		accepted.formats[i] = qualityUnset
 	}
 
-	quality, err := parseQualityParam(rawParams[1:])
-	if err != nil {
-		// Relax the parse error and give the encoding the lowest priority.
-		return CompressionEncoding{
-			Format:       format,
-			QualityValue: -1,
-			Index:        index,
-		}, true, fmt.Errorf(
-			"failed to parse quality value of compression format %s: %w",
-			enc,
-			err,
-		)
+	for item := range strings.SplitSeq(acceptEncoding, ",") {
+		name, params, _ := strings.Cut(item, ";")
+
+		format := normalizeFormat(name)
+		if format == "" {
+			continue
+		}
+
+		quality, err := parseQualityParam(strings.Split(params, ";"))
+		if err != nil {
+			continue
+		}
+
+		if format == EncodingWildcard {
+			accepted.wildcard = quality
+		} else if format == EncodingIdentity {
+			accepted.identity = quality
+		} else if i := slices.Index(c.preferred, format); i >= 0 && accepted.formats[i] == qualityUnset {
+			accepted.formats[i] = quality
+		}
 	}
 
-	// q=0 means "not acceptable".
-	if quality == 0 {
-		return zero, false, nil
+	return accepted
+}
+
+// best returns the index of the most acceptable format and its q-value, or -1
+// when no format is acceptable. Ties go to the lower index, the preferred format.
+func (a acceptedQualities) best() (int, float32) {
+	best := -1
+	bestQuality := float32(0)
+
+	for i, quality := range a.formats {
+		if quality == qualityUnset {
+			quality = a.wildcard
+		}
+
+		if quality > bestQuality {
+			best = i
+			bestQuality = quality
+		}
 	}
 
-	return CompressionEncoding{
-		Format:       format,
-		QualityValue: quality,
-		Index:        index,
-	}, true, nil
+	return best, bestQuality
+}
+
+// ParseContentEncoding parses a Content-Encoding value into the formats that were
+// applied, in order. Names are matched case-insensitively, "x-gzip" is read as gzip,
+// and "identity" and empty items are skipped. Join several header lines with ", "
+// before parsing.
+//
+// Unlike Accept-Encoding, a Content-Encoding value cannot use "*" or parameters such
+// as q-values, so they fail with ErrUnsupportedCompressionFormat, as does any
+// unregistered format. More formats than WithMaxEncodingLayers allows fail with
+// ErrTooManyEncodingLayers.
+func (c Compressors) ParseContentEncoding(contentEncoding string) ([]CompressionFormat, error) {
+	var formats []CompressionFormat
+
+	for item := range strings.SplitSeq(contentEncoding, ",") {
+		format := normalizeFormat(item)
+		if format == "" || format == EncodingIdentity {
+			continue
+		}
+
+		if !c.Supports(format) {
+			return nil, fmt.Errorf(
+				"%w: %s",
+				ErrUnsupportedCompressionFormat,
+				strings.TrimSpace(item),
+			)
+		}
+
+		// Stop early, so a long header cannot make us allocate.
+		if c.maxEncodingLayers > 0 && len(formats) == c.maxEncodingLayers {
+			return nil, fmt.Errorf(
+				"%w: more than %d",
+				ErrTooManyEncodingLayers,
+				c.maxEncodingLayers,
+			)
+		}
+
+		formats = append(formats, format)
+	}
+
+	return formats, nil
 }
 
 func parseQualityParam(params []string) (float32, error) {
@@ -189,7 +213,7 @@ func parseQualityParam(params []string) (float32, error) {
 		key = strings.TrimSpace(key)
 		value = strings.TrimSpace(value)
 
-		if key != "q" || value == "" {
+		if !strings.EqualFold(key, "q") || value == "" {
 			continue
 		}
 

@@ -77,7 +77,7 @@ func TestPooledWriterLifecycle(t *testing.T) {
 				t.Errorf("Flush() after Close error = %v, want %v", err, ErrClosed)
 			}
 
-			reader, err := compressor.Decompress(io.NopCloser(&buf))
+			reader, err := compressor.NewReader(&buf)
 			if err != nil {
 				t.Fatalf("Decompress() error: %v", err)
 			}
@@ -102,19 +102,40 @@ func TestPooledWriterLifecycle(t *testing.T) {
 	}
 }
 
-func TestPooledReaderClosesOriginal(t *testing.T) {
+func TestReaderCloseOwnership(t *testing.T) {
+	c := NewCompressors()
+
 	for format, compressor := range allCompressors {
 		t.Run(string(format), func(t *testing.T) {
 			var compressed bytes.Buffer
-			if _, err := compressor.Compress(&compressed, strings.NewReader("data")); err != nil {
+			if _, err := compressWith(compressor, &compressed, strings.NewReader("data")); err != nil {
 				t.Fatalf("Compress() error: %v", err)
 			}
 
-			original := &trackingCloser{Reader: &compressed}
+			data := compressed.Bytes()
 
-			reader, err := compressor.Decompress(original)
+			// A Compressor's reader releases the decoder but leaves its source open.
+			source := &trackingCloser{Reader: bytes.NewReader(data)}
+
+			reader, err := compressor.NewReader(source)
 			if err != nil {
-				t.Fatalf("Decompress() error: %v", err)
+				t.Fatalf("NewReader() error: %v", err)
+			}
+
+			if err := reader.Close(); err != nil {
+				t.Fatalf("Close() error: %v", err)
+			}
+
+			if source.closed {
+				t.Error("Compressor reader closed its source")
+			}
+
+			// Compressors.DecompressFormat closes the original reader too.
+			original := &trackingCloser{Reader: bytes.NewReader(data)}
+
+			reader, err = c.DecompressFormat(original, format)
+			if err != nil {
+				t.Fatalf("DecompressFormat() error: %v", err)
 			}
 
 			// Close before reading to the end; the decoder must still be reusable.
@@ -123,7 +144,11 @@ func TestPooledReaderClosesOriginal(t *testing.T) {
 			}
 
 			if !original.closed {
-				t.Error("Close() did not close the original reader")
+				t.Error("DecompressFormat reader did not close the original reader")
+			}
+
+			if _, err := reader.Read(make([]byte, 1)); !errors.Is(err, ErrClosed) {
+				t.Errorf("Read() after Close error = %v, want %v", err, ErrClosed)
 			}
 		})
 	}
@@ -224,4 +249,14 @@ func TestPoolsConcurrentRoundtrip(t *testing.T) {
 	for err := range errs {
 		t.Error(err)
 	}
+}
+
+// compressWith compresses src into w with a single compressor.
+func compressWith(compressor Compressor, w io.Writer, src io.Reader) (int64, error) {
+	writer, err := compressor.NewWriter(w)
+	if err != nil {
+		return 0, err
+	}
+
+	return copyAndClose(writer, src)
 }

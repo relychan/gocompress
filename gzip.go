@@ -15,55 +15,69 @@
 package gocompress
 
 import (
+	"fmt"
 	"io"
 	"sync"
 
 	"github.com/klauspost/compress/gzip"
 )
 
-const (
-	// EncodingGzip represents the gzip compression format.
-	EncodingGzip CompressionFormat = "gzip"
-)
+// EncodingGzip represents the gzip compression format.
+const EncodingGzip CompressionFormat = "gzip"
 
-// GzipCompressor implements the compression handler for gzip encoding.
-// Encoders and decoders are pooled, so close every writer and reader it returns.
-type GzipCompressor struct{}
+// GzipCompressor compresses with gzip. The zero value uses the default level;
+// use NewGzipCompressor for another level. Encoders and decoders are pooled, so
+// close every writer and reader it returns, and do not use them after Close.
+type GzipCompressor struct {
+	writers *writerPool[*gzip.Writer]
+}
 
 var _ Compressor = (*GzipCompressor)(nil)
 
 //nolint:gochecknoglobals // Encoders and decoders are shared across calls.
 var (
-	gzipWriterPool = newWriterPool(
-		func(w io.Writer) (*gzip.Writer, error) {
-			return gzip.NewWriter(w), nil
-		},
-	)
-	gzipReaderPool sync.Pool
+	defaultGzipWriters = newGzipWriterPool(gzip.DefaultCompression)
+	gzipReaderPool     sync.Pool
 )
 
-// NewWriter will create a new compression encoder.
-// Closing it returns the encoder to a pool, so it must not be used afterwards.
-func (gc GzipCompressor) NewWriter(w io.Writer) (io.WriteCloser, error) {
-	return gzipWriterPool.Get(w)
+func newGzipWriterPool(level int) *writerPool[*gzip.Writer] {
+	return newWriterPool(func(w io.Writer) (*gzip.Writer, error) {
+		return gzip.NewWriterLevel(w, level)
+	})
 }
 
-// Compress the reader content with gzip encoding.
-func (gc GzipCompressor) Compress(w io.Writer, src io.Reader) (int64, error) {
-	zw, err := gc.NewWriter(w)
+// NewGzipCompressor returns a gzip compressor with a compression level from
+// gzip.HuffmanOnly (-2) to gzip.BestCompression (9), or gzip.DefaultCompression (-1).
+// Register it with WithCompressor(EncodingGzip, compressor).
+func NewGzipCompressor(level int) (GzipCompressor, error) {
+	writers := newGzipWriterPool(level)
+
+	// Create the first encoder now, to validate the level.
+	writer, err := writers.Get(io.Discard)
 	if err != nil {
-		return 0, err
+		return GzipCompressor{writers: nil}, fmt.Errorf("%w: %w", ErrInvalidCompressionLevel, err)
 	}
 
-	return copyAndClose(zw, src)
+	_ = writer.Close()
+
+	return GzipCompressor{writers: writers}, nil
 }
 
-// Decompress the reader content with gzip encoding.
+// NewWriter returns a gzip encoder that writes to w.
+func (gc GzipCompressor) NewWriter(w io.Writer) (io.WriteCloser, error) {
+	if gc.writers == nil {
+		return defaultGzipWriters.Get(w)
+	}
+
+	return gc.writers.Get(w)
+}
+
+// NewReader returns a gzip decoder that reads from r.
 // The gzip header is read immediately, so an invalid stream fails here.
-func (gc GzipCompressor) Decompress(reader io.ReadCloser) (io.ReadCloser, error) {
+func (gc GzipCompressor) NewReader(r io.Reader) (io.ReadCloser, error) {
 	zr, ok := gzipReaderPool.Get().(*gzip.Reader)
 	if ok {
-		err := zr.Reset(reader)
+		err := zr.Reset(r)
 		if err != nil {
 			gzipReaderPool.Put(zr)
 
@@ -72,13 +86,13 @@ func (gc GzipCompressor) Decompress(reader io.ReadCloser) (io.ReadCloser, error)
 	} else {
 		var err error
 
-		zr, err = gzip.NewReader(reader)
+		zr, err = gzip.NewReader(r)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	return newPooledReader(zr, reader, func() {
+	return newPooledReader(zr, func() {
 		gzipReaderPool.Put(zr)
 	}), nil
 }

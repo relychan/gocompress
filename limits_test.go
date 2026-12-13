@@ -231,7 +231,7 @@ func TestZstdRejectsLargeWindow(t *testing.T) {
 		t.Fatalf("Close() error: %v", err)
 	}
 
-	reader, err := ZstdCompressor{}.Decompress(io.NopCloser(&compressed))
+	reader, err := ZstdCompressor{}.NewReader(&compressed)
 	if err == nil {
 		defer reader.Close()
 

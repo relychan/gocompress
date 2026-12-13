@@ -130,21 +130,20 @@ func (pw *pooledWriter[W]) Close() error {
 	return nil
 }
 
-// pooledReader decodes from an original reader and releases its decoder on Close.
-// It must not be used after Close, because the decoder may already serve another caller.
+// pooledReader returns its decoder to a pool on Close. It does not close the
+// reader it decodes from. It must not be used after Close, because the decoder
+// may already serve another caller.
 type pooledReader struct {
-	decoder  io.Reader
-	original io.ReadCloser
-	release  func()
-	closed   bool
+	decoder io.Reader
+	release func()
+	closed  bool
 }
 
-func newPooledReader(decoder io.Reader, original io.ReadCloser, release func()) *pooledReader {
+func newPooledReader(decoder io.Reader, release func()) *pooledReader {
 	return &pooledReader{
-		decoder:  decoder,
-		original: original,
-		release:  release,
-		closed:   false,
+		decoder: decoder,
+		release: release,
+		closed:  false,
 	}
 }
 
@@ -157,7 +156,7 @@ func (pr *pooledReader) Read(p []byte) (int, error) {
 	return pr.decoder.Read(p)
 }
 
-// Close releases the decoder first, then closes the reader it was decoding from.
+// Close returns the decoder to the pool.
 func (pr *pooledReader) Close() error {
 	if pr.closed {
 		return nil
@@ -166,5 +165,5 @@ func (pr *pooledReader) Close() error {
 	pr.closed = true
 	pr.release()
 
-	return pr.original.Close()
+	return nil
 }

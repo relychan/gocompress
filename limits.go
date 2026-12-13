@@ -33,28 +33,6 @@ var (
 	ErrDecompressedSizeExceeded = errors.New("decompressed size exceeds the limit")
 )
 
-// Option configures a Compressors instance.
-type Option func(*Compressors)
-
-// WithMaxEncodingLayers sets how many encodings can be stacked when compressing or
-// decompressing. The default is DefaultMaxEncodingLayers. A value of 0 or less
-// removes the limit.
-func WithMaxEncodingLayers(n int) Option {
-	return func(c *Compressors) {
-		c.maxEncodingLayers = n
-	}
-}
-
-// WithMaxDecompressedSize limits how many bytes a decompressed reader returns.
-// Reading past the limit fails with ErrDecompressedSizeExceeded. Use it when
-// decompressing untrusted input, to stop decompression bombs. The default is 0,
-// which means no limit. The limit only applies when at least one encoding is decoded.
-func WithMaxDecompressedSize(n int64) Option {
-	return func(c *Compressors) {
-		c.maxDecompressedSize = n
-	}
-}
-
 // checkEncodingLayers returns an error when formats has more non-empty entries than allowed.
 func (c Compressors) checkEncodingLayers(formats []CompressionFormat) error {
 	if c.maxEncodingLayers <= 0 || len(formats) <= c.maxEncodingLayers {
@@ -76,16 +54,16 @@ func (c Compressors) checkEncodingLayers(formats []CompressionFormat) error {
 	return nil
 }
 
-// limitedReadCloser returns at most remaining bytes, then fails with
+// limitedReader returns at most remaining bytes, then fails with
 // ErrDecompressedSizeExceeded instead of a silent EOF, so truncated data is
 // never mistaken for the whole body.
-type limitedReadCloser struct {
-	reader    io.ReadCloser
+type limitedReader struct {
+	reader    io.Reader
 	remaining int64
 	err       error
 }
 
-func (l *limitedReadCloser) Read(p []byte) (int, error) {
+func (l *limitedReader) Read(p []byte) (int, error) {
 	if l.err != nil {
 		return 0, l.err
 	}
@@ -111,8 +89,4 @@ func (l *limitedReadCloser) Read(p []byte) (int, error) {
 	l.err = ErrDecompressedSizeExceeded
 
 	return n, l.err
-}
-
-func (l *limitedReadCloser) Close() error {
-	return l.reader.Close()
 }

@@ -27,7 +27,7 @@ func TestDeflateCompressor_Compress(t *testing.T) {
 
 	var compressed bytes.Buffer
 	reader := strings.NewReader(testData)
-	n, err := dc.Compress(&compressed, reader)
+	n, err := compressWith(dc, &compressed, reader)
 	if err != nil {
 		t.Fatalf("Compress failed: %v", err)
 	}
@@ -44,7 +44,7 @@ func TestDeflateCompressor_Compress(t *testing.T) {
 	largeData := strings.Repeat("test ", 1000)
 	var largeCompressed bytes.Buffer
 	largeReader := strings.NewReader(largeData)
-	_, err = dc.Compress(&largeCompressed, largeReader)
+	_, err = compressWith(dc, &largeCompressed, largeReader)
 	if err != nil {
 		t.Fatalf("Compress large data failed: %v", err)
 	}
@@ -61,13 +61,13 @@ func TestDeflateCompressor_Decompress(t *testing.T) {
 	// First compress the data
 	var compressed bytes.Buffer
 	reader := strings.NewReader(testData)
-	_, err := dc.Compress(&compressed, reader)
+	_, err := compressWith(dc, &compressed, reader)
 	if err != nil {
 		t.Fatalf("Compress failed: %v", err)
 	}
 
 	// Now decompress it
-	decompressed, err := dc.Decompress(io.NopCloser(&compressed))
+	decompressed, err := dc.NewReader(io.NopCloser(&compressed))
 	if err != nil {
 		t.Fatalf("Decompress failed: %v", err)
 	}
@@ -88,7 +88,7 @@ func TestDeflateCompressor_DecompressInvalidData(t *testing.T) {
 	invalidData := "This is not deflate compressed data"
 
 	reader := io.NopCloser(strings.NewReader(invalidData))
-	decompressed, err := dc.Decompress(reader)
+	decompressed, err := dc.NewReader(reader)
 	if err != nil {
 		t.Fatalf("Decompress should not fail immediately: %v", err)
 	}
@@ -106,7 +106,7 @@ func TestDeflateCompressor_CompressEmpty(t *testing.T) {
 
 	var compressed bytes.Buffer
 	reader := strings.NewReader("")
-	n, err := dc.Compress(&compressed, reader)
+	n, err := compressWith(dc, &compressed, reader)
 	if err != nil {
 		t.Fatalf("Compress empty data failed: %v", err)
 	}
@@ -116,7 +116,7 @@ func TestDeflateCompressor_CompressEmpty(t *testing.T) {
 	}
 
 	// Decompress empty compressed data
-	decompressed, err := dc.Decompress(io.NopCloser(&compressed))
+	decompressed, err := dc.NewReader(io.NopCloser(&compressed))
 	if err != nil {
 		t.Fatalf("Decompress empty data failed: %v", err)
 	}
@@ -146,12 +146,12 @@ func TestDeflateCompressor_RoundTrip(t *testing.T) {
 		t.Run(testData[:min(20, len(testData))], func(t *testing.T) {
 			var compressed bytes.Buffer
 			reader := strings.NewReader(testData)
-			_, err := dc.Compress(&compressed, reader)
+			_, err := compressWith(dc, &compressed, reader)
 			if err != nil {
 				t.Fatalf("Compress failed: %v", err)
 			}
 
-			decompressed, err := dc.Decompress(io.NopCloser(&compressed))
+			decompressed, err := dc.NewReader(io.NopCloser(&compressed))
 			if err != nil {
 				t.Fatalf("Decompress failed: %v", err)
 			}

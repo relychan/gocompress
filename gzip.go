@@ -75,24 +75,39 @@ func (gc GzipCompressor) NewWriter(w io.Writer) (io.WriteCloser, error) {
 // NewReader returns a gzip decoder that reads from r.
 // The gzip header is read immediately, so an invalid stream fails here.
 func (gc GzipCompressor) NewReader(r io.Reader) (io.ReadCloser, error) {
-	zr, ok := gzipReaderPool.Get().(*gzip.Reader)
-	if ok {
-		err := zr.Reset(r)
-		if err != nil {
-			gzipReaderPool.Put(zr)
-
-			return nil, err
-		}
-	} else {
-		var err error
-
-		zr, err = gzip.NewReader(r)
-		if err != nil {
-			return nil, err
-		}
+	entry, ok := gzipReaderPool.Get().(*gzipDecoder)
+	if !ok {
+		entry = &gzipDecoder{reader: nil, input: newDecoderInput()}
 	}
 
-	return newPooledReader(zr, func() {
-		gzipReaderPool.Put(zr)
-	}), nil
+	input := entry.input.attach(r)
+
+	var err error
+
+	if entry.reader == nil {
+		entry.reader, err = gzip.NewReader(input)
+	} else {
+		err = entry.reader.Reset(input)
+	}
+
+	if err != nil {
+		entry.release()
+
+		return nil, err
+	}
+
+	return newPooledReader(entry.reader, entry.release), nil
+}
+
+// gzipDecoder is a pooled gzip reader with the input it reads through.
+type gzipDecoder struct {
+	// reader is nil until the first stream with a valid header.
+	reader *gzip.Reader
+	input  decoderInput
+}
+
+// release detaches the source, so the pool does not keep it alive, and pools the decoder.
+func (d *gzipDecoder) release() {
+	d.input.detach()
+	gzipReaderPool.Put(d)
 }

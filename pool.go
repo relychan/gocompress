@@ -15,6 +15,7 @@
 package gocompress
 
 import (
+	"bufio"
 	"errors"
 	"io"
 	"sync"
@@ -166,4 +167,100 @@ func (pr *pooledReader) Close() error {
 	pr.release()
 
 	return nil
+}
+
+// byteReader is what flate and gzip decoders read from without adding their own buffer.
+type byteReader interface {
+	io.Reader
+	io.ByteReader
+}
+
+// decoderInput sits between a pooled decoder and its source, so that the source
+// can be detached when the decoder goes back to the pool. Decoders keep their
+// input until their next Reset, which would otherwise keep a request body and
+// its buffers alive for as long as the decoder waits in the pool.
+//
+// The decoder always gets an io.ByteReader from attach, so flate and gzip never
+// wrap the input in a buffer of their own that could hold on to the source.
+type decoderInput struct {
+	source     sourceReader
+	byteSource byteSourceReader
+	// buffered reads from source. It is created once and reused.
+	buffered *bufio.Reader
+}
+
+func newDecoderInput() decoderInput {
+	return decoderInput{
+		source:     sourceReader{reader: nil},
+		byteSource: byteSourceReader{reader: nil, byteReader: nil},
+		buffered:   nil,
+	}
+}
+
+// attach points the input at r and returns the reader to give the decoder.
+// A source that implements io.ByteReader is read directly, so the decoder stops
+// exactly at the end of its stream; any other source is buffered.
+//
+//nolint:ireturn // The decoder needs an io.ByteReader; which one depends on r.
+func (in *decoderInput) attach(r io.Reader) byteReader {
+	if br, ok := r.(io.ByteReader); ok {
+		in.byteSource = byteSourceReader{reader: r, byteReader: br}
+
+		return &in.byteSource
+	}
+
+	in.source.reader = r
+
+	if in.buffered == nil {
+		in.buffered = bufio.NewReader(&in.source)
+	} else {
+		in.buffered.Reset(&in.source)
+	}
+
+	return in.buffered
+}
+
+// detach drops every reference to the source and any data buffered from it.
+func (in *decoderInput) detach() {
+	in.source.reader = nil
+	in.byteSource = byteSourceReader{reader: nil, byteReader: nil}
+
+	if in.buffered != nil {
+		in.buffered.Reset(&in.source)
+	}
+}
+
+// sourceReader forwards reads to the attached source, and reports EOF once detached.
+type sourceReader struct {
+	reader io.Reader
+}
+
+func (s *sourceReader) Read(p []byte) (int, error) {
+	if s.reader == nil {
+		return 0, io.EOF
+	}
+
+	return s.reader.Read(p)
+}
+
+// byteSourceReader forwards reads and byte reads to a source that supports both.
+type byteSourceReader struct {
+	reader     io.Reader
+	byteReader io.ByteReader
+}
+
+func (s *byteSourceReader) Read(p []byte) (int, error) {
+	if s.reader == nil {
+		return 0, io.EOF
+	}
+
+	return s.reader.Read(p)
+}
+
+func (s *byteSourceReader) ReadByte() (byte, error) {
+	if s.byteReader == nil {
+		return 0, io.EOF
+	}
+
+	return s.byteReader.ReadByte()
 }

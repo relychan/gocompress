@@ -80,18 +80,36 @@ func (dc DeflateCompressor) NewWriter(w io.Writer) (io.WriteCloser, error) {
 
 // NewReader returns a deflate decoder that reads from r.
 func (dc DeflateCompressor) NewReader(r io.Reader) (io.ReadCloser, error) {
-	fr, ok := deflateReaderPool.Get().(io.ReadCloser)
-	if ok {
-		// Readers from flate.NewReader always implement flate.Resetter.
-		err := fr.(flate.Resetter).Reset(r, nil) //nolint:forcetypeassert
-		if err != nil {
-			return nil, err
-		}
-	} else {
-		fr = flate.NewReader(r)
+	entry, ok := deflateReaderPool.Get().(*deflateDecoder)
+	if !ok {
+		entry = &deflateDecoder{reader: nil, input: newDecoderInput()}
 	}
 
-	return newPooledReader(fr, func() {
-		deflateReaderPool.Put(fr)
-	}), nil
+	input := entry.input.attach(r)
+
+	if entry.reader == nil {
+		entry.reader = flate.NewReader(input)
+	} else {
+		// Readers from flate.NewReader always implement flate.Resetter.
+		err := entry.reader.(flate.Resetter).Reset(input, nil) //nolint:forcetypeassert
+		if err != nil {
+			entry.release()
+
+			return nil, err
+		}
+	}
+
+	return newPooledReader(entry.reader, entry.release), nil
+}
+
+// deflateDecoder is a pooled deflate reader with the input it reads through.
+type deflateDecoder struct {
+	reader io.ReadCloser
+	input  decoderInput
+}
+
+// release detaches the source, so the pool does not keep it alive, and pools the decoder.
+func (d *deflateDecoder) release() {
+	d.input.detach()
+	deflateReaderPool.Put(d)
 }

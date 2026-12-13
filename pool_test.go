@@ -19,9 +19,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
+	"weak"
 )
 
 var allCompressors = map[CompressionFormat]Compressor{
@@ -259,4 +261,101 @@ func compressWith(compressor Compressor, w io.Writer, src io.Reader) (int64, err
 	}
 
 	return copyAndClose(writer, src)
+}
+
+// largeSource is a compressed body backed by a large buffer, like a request body.
+type largeSource struct {
+	*bytes.Reader
+
+	payload []byte
+}
+
+// plainReader hides io.ByteReader, like most network bodies.
+type plainReader struct {
+	reader io.Reader
+}
+
+func (p *plainReader) Read(b []byte) (int, error) {
+	return p.reader.Read(b)
+}
+
+// decodeAndClose decodes compressed from a fresh large source, closes the
+// reader and returns a weak pointer to the source.
+//
+//go:noinline
+func decodeAndClose(t *testing.T, compressor Compressor, compressed []byte, asByteReader bool) weak.Pointer[largeSource] {
+	t.Helper()
+
+	source := &largeSource{Reader: bytes.NewReader(compressed), payload: make([]byte, 16<<20)}
+	pointer := weak.Make(source)
+
+	var input io.Reader = source
+	if !asByteReader {
+		input = &plainReader{reader: source}
+	}
+
+	reader, err := compressor.NewReader(input)
+	if err != nil {
+		t.Fatalf("NewReader() error: %v", err)
+	}
+
+	if _, err := io.Copy(io.Discard, reader); err != nil {
+		t.Fatalf("Copy() error: %v", err)
+	}
+
+	if err := reader.Close(); err != nil {
+		t.Fatalf("Close() error: %v", err)
+	}
+
+	return pointer
+}
+
+func TestPooledDecoderReleasesSource(t *testing.T) {
+	for format, compressor := range allCompressors {
+		var compressed bytes.Buffer
+		if _, err := compressWith(compressor, &compressed, strings.NewReader("release me")); err != nil {
+			t.Fatalf("compress error: %v", err)
+		}
+
+		for _, asByteReader := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/byteReader=%t", format, asByteReader), func(t *testing.T) {
+				pointer := decodeAndClose(t, compressor, compressed.Bytes(), asByteReader)
+
+				// One GC moves pool entries to the victim cache, where they stay
+				// reachable, so the source is only freed if the decoder let go of it.
+				runtime.GC()
+
+				if pointer.Value() != nil {
+					t.Error("the pooled decoder keeps the closed source alive")
+				}
+			})
+		}
+	}
+}
+
+func TestDeflateStopsAtStreamEnd(t *testing.T) {
+	var compressed bytes.Buffer
+	if _, err := compressWith(DeflateCompressor{}, &compressed, strings.NewReader("payload")); err != nil {
+		t.Fatal(err)
+	}
+
+	// A source that implements io.ByteReader is read exactly up to the end of the stream.
+	source := bytes.NewReader(append(compressed.Bytes(), "TRAILER"...))
+
+	reader, err := DeflateCompressor{}.NewReader(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := io.ReadAll(reader)
+	if err != nil || string(got) != "payload" {
+		t.Fatalf("ReadAll() = %q, %v", got, err)
+	}
+
+	_ = reader.Close()
+
+	rest, _ := io.ReadAll(source)
+	if string(rest) != "TRAILER" {
+		t.Errorf("bytes left after the stream = %q, want %q", rest, "TRAILER")
+	}
 }

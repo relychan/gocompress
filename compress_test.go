@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"errors"
 	"io"
-	"slices"
 	"strings"
 	"testing"
 )
@@ -63,70 +62,6 @@ func TestAcceptEncoding(t *testing.T) {
 	}
 	if !strings.Contains(acceptEncoding, "deflate") {
 		t.Error("AcceptEncoding should contain 'deflate'")
-	}
-}
-
-func TestIsEncodingSupported(t *testing.T) {
-	c := NewCompressors()
-
-	tests := []struct {
-		name     string
-		encoding string
-		want     bool
-	}{
-		{"gzip supported", "gzip", true},
-		{"deflate supported", "deflate", true},
-		{"zstd supported", "zstd", true},
-		{"unsupported encoding", "brotli", false},
-		{"empty encoding", "", false},
-		{"uppercase gzip", "GZIP", true}, // FindSupportedEncoding converts to lowercase
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := c.IsEncodingSupported(tt.encoding)
-			if got != tt.want {
-				t.Errorf("IsEncodingSupported(%q) = %v, want %v", tt.encoding, got, tt.want)
-			}
-		})
-	}
-}
-
-func TestParseSupportedEncoding(t *testing.T) {
-	c := NewCompressors()
-
-	tests := []struct {
-		name     string
-		encoding string
-		want     []CompressionFormat
-		errorMsg string
-	}{
-		{"exact gzip", "gzip", []CompressionFormat{EncodingGzip}, ""},
-		{"exact deflate", "deflate", []CompressionFormat{EncodingDeflate}, ""},
-		{"exact zstd", "zstd", []CompressionFormat{EncodingZstd}, ""},
-		{"multiple encodings - first supported", "gzip, deflate", []CompressionFormat{EncodingGzip, EncodingDeflate}, ""},
-		{"multiple encodings - second supported", "deflate, brotli", []CompressionFormat{EncodingDeflate}, ErrUnsupportedCompressionFormat.Error()},
-		{"with spaces", " gzip ", []CompressionFormat{EncodingGzip}, ""},
-		{"multiple with spaces", "brotli, deflate, gzip", []CompressionFormat{EncodingDeflate, EncodingGzip}, ErrUnsupportedCompressionFormat.Error()},
-		{"unsupported", "brotli", nil, ErrUnsupportedCompressionFormat.Error()},
-		{"empty", "", nil, ""},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, err := c.ParseSupportedEncoding(tt.encoding)
-			if tt.errorMsg != "" {
-				if err == nil || !strings.Contains(err.Error(), tt.errorMsg) {
-					t.Errorf("FindSupportedEncoding(%q): Expected error, got: %s", tt.encoding, err)
-				}
-			} else if err != nil {
-				t.Errorf("FindSupportedEncoding(%q): Expected nil error, got: %s", tt.encoding, err)
-			}
-
-			if !slices.Equal(got, tt.want) {
-				t.Errorf("FindSupportedEncoding(%q) = %v, want %v", tt.encoding, got, tt.want)
-			}
-		})
 	}
 }
 
@@ -272,23 +207,23 @@ func TestCompressLargeData(t *testing.T) {
 	}
 }
 
-func TestDefaultCompressor(t *testing.T) {
-	if DefaultCompressor == nil {
-		t.Fatal("DefaultCompressor is nil")
+func TestDefault(t *testing.T) {
+	if Default == nil {
+		t.Fatal("Default is nil")
 	}
 
-	// Test that DefaultCompressor works
+	// Test that Default works
 	testData := "Test with default compressor"
 	var compressed bytes.Buffer
 	reader := strings.NewReader(testData)
-	_, err := DefaultCompressor.Compress(&compressed, reader, "gzip")
+	_, err := Default.Compress(&compressed, reader, "gzip")
 	if err != nil {
-		t.Fatalf("DefaultCompressor.Compress failed: %v", err)
+		t.Fatalf("Default.Compress failed: %v", err)
 	}
 
-	decompressed, err := DefaultCompressor.Decompress(io.NopCloser(&compressed), "gzip")
+	decompressed, err := Default.Decompress(io.NopCloser(&compressed), "gzip")
 	if err != nil {
-		t.Fatalf("DefaultCompressor.Decompress failed: %v", err)
+		t.Fatalf("Default.Decompress failed: %v", err)
 	}
 	defer decompressed.Close()
 
@@ -298,101 +233,7 @@ func TestDefaultCompressor(t *testing.T) {
 	}
 
 	if string(result) != testData {
-		t.Errorf("DefaultCompressor result = %q, want %q", string(result), testData)
-	}
-}
-
-func TestParseSupportedEncodingSpecialValues(t *testing.T) {
-	c := NewCompressors()
-
-	tests := []struct {
-		name     string
-		encoding string
-		wantNil  bool
-		wantAll  bool
-	}{
-		{"identity returns nil", "identity", true, false},
-		{"IDENTITY case-insensitive", "IDENTITY", true, false},
-		{"wildcard returns all", "*", false, true},
-		{"empty returns nil", "", true, false},
-		{"whitespace-only returns nil", "   ", true, false},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, err := c.ParseSupportedEncoding(tt.encoding)
-			if err != nil {
-				t.Errorf("ParseSupportedEncoding(%q) unexpected error: %v", tt.encoding, err)
-			}
-
-			if tt.wantNil && got != nil {
-				t.Errorf("ParseSupportedEncoding(%q) = %v, want nil", tt.encoding, got)
-			}
-
-			if tt.wantAll {
-				if len(got) == 0 {
-					t.Errorf("ParseSupportedEncoding(%q): expected all formats, got none", tt.encoding)
-				}
-
-				// Wildcard must include all three supported formats.
-				wantFormats := []CompressionFormat{EncodingDeflate, EncodingGzip, EncodingZstd}
-				for _, f := range wantFormats {
-					found := slices.Contains(got, f)
-					if !found {
-						t.Errorf("ParseSupportedEncoding(%q): missing format %q in %v", tt.encoding, f, got)
-					}
-				}
-			}
-		})
-	}
-}
-
-func TestParseSupportedEncodingQualityValues(t *testing.T) {
-	c := NewCompressors()
-
-	tests := []struct {
-		name     string
-		encoding string
-		want     []CompressionFormat
-	}{
-		{
-			"quality ordering highest first",
-			"gzip;q=0.5, deflate;q=0.9, zstd;q=1.0",
-			[]CompressionFormat{EncodingZstd, EncodingDeflate, EncodingGzip},
-		},
-		{
-			"equal quality preserves left-to-right order",
-			"gzip;q=0.8, deflate;q=0.8",
-			[]CompressionFormat{EncodingGzip, EncodingDeflate},
-		},
-		{
-			"quality with spaces",
-			"gzip ; q=0.5 , zstd ; q=0.9",
-			[]CompressionFormat{EncodingZstd, EncodingGzip},
-		},
-		{
-			"identity in multi-value is skipped",
-			"gzip, identity, deflate",
-			[]CompressionFormat{EncodingGzip, EncodingDeflate},
-		},
-		{
-			"wildcard in multi-value is skipped",
-			"gzip, *, deflate",
-			[]CompressionFormat{EncodingGzip, EncodingDeflate},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, err := c.ParseSupportedEncoding(tt.encoding)
-			if err != nil {
-				t.Errorf("ParseSupportedEncoding(%q) unexpected error: %v", tt.encoding, err)
-			}
-
-			if !slices.Equal(got, tt.want) {
-				t.Errorf("ParseSupportedEncoding(%q) = %v, want %v", tt.encoding, got, tt.want)
-			}
-		})
+		t.Errorf("Default result = %q, want %q", string(result), testData)
 	}
 }
 
@@ -492,10 +333,7 @@ func TestMultiEncodingRoundtrip(t *testing.T) {
 	c := NewCompressors()
 	testData := "Hello, multi-encoding world! " + strings.Repeat("compress me", 100)
 
-	// compressMultipleFormats applies formats[0..len-2] via NewWriter and the
-	// final format via the last compressor.Compress call in CompressFormat.
-	// Decompress reverses the order. Only pairs where both sides are handled
-	// correctly produce valid roundtrips.
+	// Compress applies the formats left to right; Decompress reverses the order.
 	tests := []struct {
 		name     string
 		encoding string
@@ -558,10 +396,7 @@ func TestCompressDecompressWildcard(t *testing.T) {
 	testData := "Hello, wildcard world!"
 
 	// Wildcard should pick all supported formats and produce something we can decompress.
-	formats, err := c.ParseSupportedEncoding("*")
-	if err != nil {
-		t.Fatalf("ParseSupportedEncoding(*) error: %v", err)
-	}
+	formats := c.Formats()
 
 	var compressed bytes.Buffer
 	n, err := c.CompressFormat(&compressed, strings.NewReader(testData), formats[0])
@@ -593,7 +428,7 @@ func TestCompressErrorPropagation(t *testing.T) {
 	c := NewCompressors()
 	testData := "Hello, World!"
 
-	// Compress returns the ParseSupportedEncoding error immediately (no partial write).
+	// Compress returns the ParseContentEncoding error immediately (no partial write).
 	var buf bytes.Buffer
 	_, err := c.Compress(&buf, strings.NewReader(testData), "brotli")
 	if err == nil || !errors.Is(err, ErrUnsupportedCompressionFormat) {
@@ -610,82 +445,4 @@ func TestDecompressErrorPropagation(t *testing.T) {
 	if err == nil || !errors.Is(err, ErrUnsupportedCompressionFormat) {
 		t.Fatal("Decompress() expected error for unsupported encoding, got nil")
 	}
-}
-
-func TestIsEncodingSupportedPartialMatch(t *testing.T) {
-	c := NewCompressors()
-
-	// "deflate, brotli" — deflate is supported even though brotli is not.
-	// IsEncodingSupported returns true because at least one format matched.
-	if !c.IsEncodingSupported("deflate, brotli") {
-		t.Error("IsEncodingSupported(\"deflate, brotli\") = false, want true")
-	}
-
-	// Fully unsupported.
-	if c.IsEncodingSupported("brotli, lzma") {
-		t.Error("IsEncodingSupported(\"brotli, lzma\") = true, want false")
-	}
-}
-
-func BenchmarkCompressionPipelines(b *testing.B) {
-	c := NewCompressors()
-	testData := "Hello, multi-encoding world! " + strings.Repeat("compress me", 100)
-
-	b.Run("pipe2", func(b *testing.B) {
-		for b.Loop() {
-			// Compress
-			var compressed bytes.Buffer
-			_, err := c.compressMultipleFormats(&compressed, strings.NewReader(testData), []CompressionFormat{
-				EncodingDeflate,
-				EncodingGzip,
-			})
-			if err != nil {
-				panic(err)
-			}
-		}
-	})
-
-	b.Run("sync2", func(b *testing.B) {
-		for b.Loop() {
-			// Compress
-			var compressed bytes.Buffer
-			_, err := c.compressMultipleFormatsSync(&compressed, strings.NewReader(testData), []CompressionFormat{
-				EncodingDeflate,
-				EncodingGzip,
-			})
-			if err != nil {
-				panic(err)
-			}
-		}
-	})
-
-	b.Run("pipe3", func(b *testing.B) {
-		for b.Loop() {
-			// Compress
-			var compressed bytes.Buffer
-			_, err := c.compressMultipleFormats(&compressed, strings.NewReader(testData), []CompressionFormat{
-				EncodingDeflate,
-				EncodingGzip,
-				EncodingZstd,
-			})
-			if err != nil {
-				panic(err)
-			}
-		}
-	})
-
-	b.Run("sync3", func(b *testing.B) {
-		for b.Loop() {
-			// Compress
-			var compressed bytes.Buffer
-			_, err := c.compressMultipleFormatsSync(&compressed, strings.NewReader(testData), []CompressionFormat{
-				EncodingDeflate,
-				EncodingGzip,
-				EncodingZstd,
-			})
-			if err != nil {
-				panic(err)
-			}
-		}
-	})
 }

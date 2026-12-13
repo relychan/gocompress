@@ -27,7 +27,7 @@ func TestGzipCompressor_Compress(t *testing.T) {
 
 	var compressed bytes.Buffer
 	reader := strings.NewReader(testData)
-	n, err := gc.Compress(&compressed, reader)
+	n, err := compressWith(gc, &compressed, reader)
 	if err != nil {
 		t.Fatalf("Compress failed: %v", err)
 	}
@@ -44,7 +44,7 @@ func TestGzipCompressor_Compress(t *testing.T) {
 	largeData := strings.Repeat("test ", 1000)
 	var largeCompressed bytes.Buffer
 	largeReader := strings.NewReader(largeData)
-	_, err = gc.Compress(&largeCompressed, largeReader)
+	_, err = compressWith(gc, &largeCompressed, largeReader)
 	if err != nil {
 		t.Fatalf("Compress large data failed: %v", err)
 	}
@@ -61,13 +61,13 @@ func TestGzipCompressor_Decompress(t *testing.T) {
 	// First compress the data
 	var compressed bytes.Buffer
 	reader := strings.NewReader(testData)
-	_, err := gc.Compress(&compressed, reader)
+	_, err := compressWith(gc, &compressed, reader)
 	if err != nil {
 		t.Fatalf("Compress failed: %v", err)
 	}
 
 	// Now decompress it
-	decompressed, err := gc.Decompress(io.NopCloser(&compressed))
+	decompressed, err := gc.NewReader(io.NopCloser(&compressed))
 	if err != nil {
 		t.Fatalf("Decompress failed: %v", err)
 	}
@@ -88,7 +88,7 @@ func TestGzipCompressor_DecompressInvalidData(t *testing.T) {
 	invalidData := "This is not gzip compressed data"
 
 	reader := io.NopCloser(strings.NewReader(invalidData))
-	_, err := gc.Decompress(reader)
+	_, err := gc.NewReader(reader)
 	if err == nil {
 		t.Error("Decompress should fail with invalid gzip data")
 	}
@@ -99,7 +99,7 @@ func TestGzipCompressor_CompressEmpty(t *testing.T) {
 
 	var compressed bytes.Buffer
 	reader := strings.NewReader("")
-	n, err := gc.Compress(&compressed, reader)
+	n, err := compressWith(gc, &compressed, reader)
 	if err != nil {
 		t.Fatalf("Compress empty data failed: %v", err)
 	}
@@ -109,7 +109,7 @@ func TestGzipCompressor_CompressEmpty(t *testing.T) {
 	}
 
 	// Decompress empty compressed data
-	decompressed, err := gc.Decompress(io.NopCloser(&compressed))
+	decompressed, err := gc.NewReader(io.NopCloser(&compressed))
 	if err != nil {
 		t.Fatalf("Decompress empty data failed: %v", err)
 	}
@@ -139,12 +139,12 @@ func TestGzipCompressor_RoundTrip(t *testing.T) {
 		t.Run(testData[:min(20, len(testData))], func(t *testing.T) {
 			var compressed bytes.Buffer
 			reader := strings.NewReader(testData)
-			_, err := gc.Compress(&compressed, reader)
+			_, err := compressWith(gc, &compressed, reader)
 			if err != nil {
 				t.Fatalf("Compress failed: %v", err)
 			}
 
-			decompressed, err := gc.Decompress(io.NopCloser(&compressed))
+			decompressed, err := gc.NewReader(io.NopCloser(&compressed))
 			if err != nil {
 				t.Fatalf("Decompress failed: %v", err)
 			}

@@ -27,7 +27,7 @@ func TestZstdCompressor_Compress(t *testing.T) {
 
 	var compressed bytes.Buffer
 	reader := strings.NewReader(testData)
-	n, err := zc.Compress(&compressed, reader)
+	n, err := compressWith(zc, &compressed, reader)
 	if err != nil {
 		t.Fatalf("Compress failed: %v", err)
 	}
@@ -44,7 +44,7 @@ func TestZstdCompressor_Compress(t *testing.T) {
 	largeData := strings.Repeat("test ", 1000)
 	var largeCompressed bytes.Buffer
 	largeReader := strings.NewReader(largeData)
-	_, err = zc.Compress(&largeCompressed, largeReader)
+	_, err = compressWith(zc, &largeCompressed, largeReader)
 	if err != nil {
 		t.Fatalf("Compress large data failed: %v", err)
 	}
@@ -61,13 +61,13 @@ func TestZstdCompressor_Decompress(t *testing.T) {
 	// First compress the data
 	var compressed bytes.Buffer
 	reader := strings.NewReader(testData)
-	_, err := zc.Compress(&compressed, reader)
+	_, err := compressWith(zc, &compressed, reader)
 	if err != nil {
 		t.Fatalf("Compress failed: %v", err)
 	}
 
 	// Now decompress it
-	decompressed, err := zc.Decompress(io.NopCloser(&compressed))
+	decompressed, err := zc.NewReader(io.NopCloser(&compressed))
 	if err != nil {
 		t.Fatalf("Decompress failed: %v", err)
 	}
@@ -88,7 +88,7 @@ func TestZstdCompressor_DecompressInvalidData(t *testing.T) {
 	invalidData := "This is not zstd compressed data"
 
 	reader := io.NopCloser(strings.NewReader(invalidData))
-	decompressed, err := zc.Decompress(reader)
+	decompressed, err := zc.NewReader(reader)
 	if err != nil {
 		// Some invalid data may fail immediately
 		return
@@ -107,7 +107,7 @@ func TestZstdCompressor_CompressEmpty(t *testing.T) {
 
 	var compressed bytes.Buffer
 	reader := strings.NewReader("")
-	n, err := zc.Compress(&compressed, reader)
+	n, err := compressWith(zc, &compressed, reader)
 	if err != nil {
 		t.Fatalf("Compress empty data failed: %v", err)
 	}
@@ -117,7 +117,7 @@ func TestZstdCompressor_CompressEmpty(t *testing.T) {
 	}
 
 	// Decompress empty compressed data
-	decompressed, err := zc.Decompress(io.NopCloser(&compressed))
+	decompressed, err := zc.NewReader(io.NopCloser(&compressed))
 	if err != nil {
 		t.Fatalf("Decompress empty data failed: %v", err)
 	}
@@ -147,12 +147,12 @@ func TestZstdCompressor_RoundTrip(t *testing.T) {
 		t.Run(testData[:min(20, len(testData))], func(t *testing.T) {
 			var compressed bytes.Buffer
 			reader := strings.NewReader(testData)
-			_, err := zc.Compress(&compressed, reader)
+			_, err := compressWith(zc, &compressed, reader)
 			if err != nil {
 				t.Fatalf("Compress failed: %v", err)
 			}
 
-			decompressed, err := zc.Decompress(io.NopCloser(&compressed))
+			decompressed, err := zc.NewReader(io.NopCloser(&compressed))
 			if err != nil {
 				t.Fatalf("Decompress failed: %v", err)
 			}
@@ -176,12 +176,12 @@ func TestZstdReader_Close(t *testing.T) {
 
 	var compressed bytes.Buffer
 	reader := strings.NewReader(testData)
-	_, err := zc.Compress(&compressed, reader)
+	_, err := compressWith(zc, &compressed, reader)
 	if err != nil {
 		t.Fatalf("Compress failed: %v", err)
 	}
 
-	decompressed, err := zc.Decompress(io.NopCloser(&compressed))
+	decompressed, err := zc.NewReader(io.NopCloser(&compressed))
 	if err != nil {
 		t.Fatalf("Decompress failed: %v", err)
 	}
